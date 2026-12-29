@@ -1,0 +1,42 @@
+{
+  "lead": {
+    "project_files": true,
+    "write": ["board/bets/*/log.md", "board/inbox/*"]
+  },
+  "drift-check": {
+    "project_files": false,
+    "write": ["board/bets/*/log.md", "board/DIRECTION.md", "board/inbox/*"]
+  },
+  "direction-review": {
+    "project_files": false,
+    "write": ["board/DIRECTION.md", "board/OBLIGATIONS.md", "board/bets/*", "board/graveyard/*", "board/inbox/*"]
+  },
+  "verifier": {
+    "project_files": true,
+    "write": ["board/LEDGER.md", "board/inbox/*"]
+  },
+  "obstruction-hunter": {
+    "project_files": true,
+    "write": ["board/inbox/*"]
+  },
+  "literature-scout": {
+    "project_files": false,
+    "write": ["board/inbox/*"]
+  },
+  "adjacent-problems": {
+    "project_files": true,
+    "write": ["board/inbox/*"]
+  },
+  "resource-manager": {
+    "project_files": false,
+    "write": ["board/metrics/*", "board/inbox/*"]
+  },
+  "briefer": {
+    "project_files": false,
+    "write": ["board/BRIEF.md"]
+  },
+  "harness-evaluator": {
+    "project_files": false,
+    "write": ["board/inbox/*"]
+  }
+}
