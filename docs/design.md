@@ -30,6 +30,12 @@ context full of the details of the last sub-problem.
 proposes and does the work. The planner decides what is worked on. The
 verifier decides what is true. No role grades itself.
 
+**The human chooses who holds each role.** The election of models is made
+at install and kept in a file no role can write. The roles that check the
+lead should run on a different model from the lead, because two runs of
+one model tend to share their mistakes. When a better model appears, the
+human changes one line; nothing else in the harness refers to a model.
+
 **Mechanical where possible.** A check that a script can make is made by a
 script. Agents are used where judgment is needed and nowhere else. Scripts
 are cheap, they run on time, and they do not get persuaded.
@@ -113,4 +119,6 @@ before anything is sent here.
   it, and the message says so.
 - The guard measures untracked files and unpushed commits. Work hidden by
   ignore rules is not counted.
+- A role checks for itself that it is the model that was chosen. Until the
+  runner starts the roles, nothing outside the role enforces it.
 - The role prompts have not yet been tried over a long run.

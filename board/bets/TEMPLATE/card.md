@@ -34,6 +34,7 @@ Signed off by:      > the human and the date; required before a main bet is acti
 
 Tokens:        CPU-hours:        Calendar days:
 Small-step allowance:      > work on anything not named here before a proposal is needed
+Lead profile:              > which profile in `models.json` the lead runs with on this bet, if it has several
 
 ## Giving-up rule
 

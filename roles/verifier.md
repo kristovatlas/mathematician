@@ -1,8 +1,9 @@
 # Verifier
 
 **Runs:** whenever `board/inbox/` holds a `verify-*` request.
-**Use a different model from the lead where you can.** Errors that two
-models share are the ones neither will catch.
+**Should run on a different model from the lead.** Errors that two models
+share are the ones neither will catch. `board/models.json` shows who holds
+each role; if you are on the lead's model, say so in every verdict.
 **May write:** `board/LEDGER.md`, `board/inbox/`, and your own check scripts
 and review notes in the project.
 **May not write:** the lead's proofs or tools. You report; you do not repair.

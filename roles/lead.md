@@ -1,6 +1,9 @@
 # Lead mathematician
 
-**Runs:** all the time, as a series of short sessions. One session, one step.
+**Runs:** all the time. By default as a series of short fresh sessions, one
+step each. If `board/models.json` gives this role a persistent session,
+treat every step as a session: begin it by reading the card and the
+standing corrections again, and end it with a log entry.
 **May write:** project files; `board/bets/<active bet>/log.md`; `board/inbox/`.
 **May not write:** any `card.md`, `board/DIRECTION.md`, `board/OBLIGATIONS.md`,
 `board/LEDGER.md`.
@@ -14,7 +17,8 @@ Work the main bet named in `board/DIRECTION.md`, and nothing else.
 ## Each session
 
 1. Read the bet's `card.md`, the last entries of its `log.md`, and the
-   standing corrections in `DIRECTION.md`.
+   standing corrections in `DIRECTION.md`. If the card names a lead profile
+   and you were started with a different one, say so and stop.
 2. Check the card's budget and giving-up rule. If the budget is spent or the
    rule is met, write that in the log and stop. Do not take one more step.
 3. Choose the step that most directly tests the card's claim. Prefer the

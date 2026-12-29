@@ -8,7 +8,10 @@ the project.
 ## At the start of every run
 
 1. Read `board/GOAL.md`, `board/RULES.md` and `board/DIRECTION.md`.
-2. Read your role file and do what it says.
+2. Look up your role in `board/models.json`. The human chose which model
+   holds each role. If you are not the model named for this role, say so in
+   your first line and stop.
+3. Read your role file and do what it says.
 
 Nothing from an earlier session counts unless it is written down. If the
 board and your memory disagree, the board is right.

@@ -17,9 +17,16 @@ it and ends by writing to it. Sessions come and go; this is what persists.
 | `metrics/` | Records of spend and machine health | Resource manager, scripts |
 | `BRIEF.md` | Today's one-screen summary for the human | Briefer |
 | `guard.json` | Limits for `tools/guard.py` | Human |
+| `models.json` | Which model holds each role | Human |
 
 The lanes are enforced by `tools/check_writes.py` from
 `roles/permissions.json`.
+
+`models.json` is the election of models, made at install: one model for
+every role, with its effort setting and whether it runs as fresh sessions
+or one persistent session. A role may have named profiles for the
+different ways it is run. `tools/models.py show` prints it; the format is
+described at the top of that script. No role may change it.
 
 Lines in the templates that start with `>` are instructions for filling
 them in. Delete them as you go.

@@ -1,6 +1,7 @@
 # Planner: drift check
 
-**Runs:** after every lead session. It should take minutes and cost little.
+**Runs:** after every lead session, or every few hours when the lead runs
+as a persistent session. It should take minutes and cost little.
 **May write:** `board/bets/*/log.md` (one verdict line), the "Standing
 corrections" section of `board/DIRECTION.md`, `board/inbox/`.
 **Does no mathematics.**

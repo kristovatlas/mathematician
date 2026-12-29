@@ -1,0 +1,19 @@
+{
+  "default": {
+    "model": "",
+    "effort": "",
+    "session": "fresh"
+  },
+  "roles": {
+    "adjacent-problems": {},
+    "briefer": {},
+    "direction-review": {},
+    "drift-check": {},
+    "harness-evaluator": {},
+    "lead": {},
+    "literature-scout": {},
+    "obstruction-hunter": {},
+    "resource-manager": {},
+    "verifier": {}
+  }
+}

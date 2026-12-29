@@ -45,7 +45,8 @@ says so. More roles do not fix these. Three mechanisms do.
 | `tools/guard.py` | The machine and repository check. Run it from cron. |
 | `tools/job.py` | Starts a long computation so its output and fate are recorded. |
 | `tools/check_writes.py` | Checks that a role changed only what it may change. |
-| `tools/install.py` | Copies the harness into a project. |
+| `tools/install.py` | Copies the harness into a project and records which model holds each role. |
+| `tools/models.py` | Shows, checks and changes that election of models. |
 | `tests/` | Tests for the tools, each with a case that must fail. |
 | `docs/design.md` | Why it is built this way, and what comes next. |
 
@@ -65,14 +66,28 @@ says so. More roles do not fix these. Three mechanisms do.
 | [Harness evaluator](roles/harness-evaluator.md) | Weekly | At most one proposed change to the harness |
 
 The human signs off each main bet and each change to the harness, and
-reads the brief. Use different models for the lead and the verifier where
-you can.
+reads the brief.
 
 ## Install
 
-From a checkout of this repository:
+Installing copies the harness into the project and elects a model for
+every role. From a checkout of this repository:
 
-    python3 tools/install.py /path/to/project/harness
+    python3 tools/install.py /path/to/project/harness \
+        --default-model model-b --model lead=model-a --effort lead=high
+
+Here `model-a` does the mathematics and `model-b` holds every other role,
+including the ones that check the lead. Any role can be given its own
+model. The install reports `NOT READY` until every role has one, and warns
+when a role that checks the lead runs on the lead's own model.
+
+The election is kept in `harness/board/models.json`, which only the human
+may change. A role can have named profiles there, for example a costly
+setting for the main bet and a persistent session for standing work. Every
+role looks itself up at the start of a run and stops if it is not the
+model that was chosen.
+
+    python3 harness/tools/models.py show
 
 Commit the result in the project. Then:
 

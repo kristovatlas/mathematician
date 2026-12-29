@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Which model holds which role.
+
+    models.py show  [--harness DIR]
+    models.py check [--harness DIR]
+    models.py get ROLE [--profile NAME] [--harness DIR]
+    models.py set [--default-model M] [--model ROLE=M ...] [--effort ROLE=E ...] [--harness DIR]
+
+The human elects a model for every role when the harness is installed, and
+the choice is recorded in board/models.json. No role may change that file.
+
+    {
+      "default": {"model": "model-b", "session": "fresh"},
+      "roles": {
+        "lead": {
+          "model": "model-a",
+          "effort": "high",
+          "profiles": {
+            "deep": {"effort": "highest"},
+            "standing": {"session": "persistent"}
+          }
+        }
+      }
+    }
+
+A role with no entry of its own, or with a field left empty, takes the
+default. A profile is a named variation of a role's entry, for a role that
+is run in more than one way; a bet card can name the profile the lead
+should use on that bet.
+
+Fields:
+    model     the name of the model the human chose for the role
+    command   how to start it; for a runner to use
+    effort    the effort or reasoning setting, in that model's own terms
+    session   "fresh": every run is a new session (the default);
+              "persistent": one long session that keeps its context
+    note      anything else the person starting the role should know
+
+"check" exits 1 when a role has no model or the file has a mistake. It
+warns when a role that checks the lead runs on the same model as the lead.
+
+Standard library only.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+FIELDS = ("model", "command", "effort", "session", "note")
+SESSIONS = ("fresh", "persistent")
+CHECKERS = ("verifier", "drift-check", "direction-review", "obstruction-hunter")
+
+
+def harness_dir(given=None):
+    return Path(given).resolve() if given else Path(__file__).resolve().parent.parent
+
+
+def load(harness):
+    """The election as recorded, and the names of all roles."""
+    path = Path(harness) / "board" / "models.json"
+    data = json.loads(path.read_text()) if path.exists() else {}
+    roles = sorted(json.loads((Path(harness) / "roles" / "permissions.json").read_text()))
+    return data, roles
+
+
+def save(harness, data):
+    path = Path(harness) / "board" / "models.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def filled(entry):
+    return {k: v for k, v in entry.items() if k in FIELDS and v not in ("", None)}
+
+
+def resolve(data, role, profile=None):
+    """The settings a role runs with: the default, then the role's own
+    entry, then the named profile."""
+    entry = filled(data.get("default", {}))
+    own = data.get("roles", {}).get(role, {})
+    entry.update(filled(own))
+    if profile is not None:
+        profiles = own.get("profiles", {})
+        if profile not in profiles:
+            raise KeyError(f"role '{role}' has no profile '{profile}'")
+        entry.update(filled(profiles[profile]))
+    entry.setdefault("session", "fresh")
+    return entry
+
+
+def problems(data, roles):
+    """(errors, warnings) for an election."""
+    errors, warnings = [], []
+    if not isinstance(data, dict):
+        return ["models.json must hold one object"], warnings
+
+    def shape(where, entry, allowed):
+        if not isinstance(entry, dict):
+            errors.append(f"{where}: must be an object")
+            return False
+        for key in sorted(set(entry) - set(allowed)):
+            errors.append(f"{where}: unknown field '{key}'")
+        return True
+
+    for key in sorted(set(data) - {"default", "roles"}):
+        errors.append(f"unknown top-level setting '{key}'")
+    shape("default", data.get("default", {}), FIELDS)
+    if shape("roles", data.get("roles", {}), roles):
+        for role, entry in sorted(data.get("roles", {}).items()):
+            if role in roles and shape(role, entry, FIELDS + ("profiles",)):
+                if shape(f"{role} profiles", entry.get("profiles", {}), entry.get("profiles", {}) or ()):
+                    for name, profile in sorted(entry.get("profiles", {}).items()):
+                        shape(f"{role} profile '{name}'", profile, FIELDS)
+    if errors:
+        return errors, warnings
+
+    for role in roles:
+        for profile in [None] + sorted(data.get("roles", {}).get(role, {}).get("profiles", {})):
+            entry = resolve(data, role, profile)
+            label = role if profile is None else f"{role} profile '{profile}'"
+            if not entry.get("model"):
+                errors.append(f"{label}: no model elected")
+            if entry["session"] not in SESSIONS:
+                errors.append(f"{label}: session is '{entry['session']}', must be one of {', '.join(SESSIONS)}")
+
+    def name(role):
+        return str(resolve(data, role).get("model", "")).strip().lower()
+
+    if "lead" in roles and name("lead"):
+        same = [role for role in CHECKERS if role in roles and name(role) == name("lead")]
+        if same:
+            warnings.append("these roles check the lead and run on the same model as the lead: "
+                            + ", ".join(same) + ". Errors the two share will not be caught.")
+    return errors, warnings
+
+
+def assign(data, roles, default_model=None, models=(), efforts=()):
+    """Apply choices given on a command line. Returns the changed election."""
+    data.setdefault("default", {})
+    data.setdefault("roles", {})
+    if default_model:
+        data["default"]["model"] = default_model
+    for field, pairs in (("model", models), ("effort", efforts)):
+        for pair in pairs:
+            role, sep, value = pair.partition("=")
+            if not sep or not value:
+                raise SystemExit(f"expected ROLE=VALUE, got '{pair}'")
+            if role not in roles:
+                raise SystemExit(f"'{role}' is not a role; the roles are: {', '.join(roles)}")
+            data["roles"].setdefault(role, {})[field] = value
+    return data
+
+
+def table(data, roles):
+    rows = [("role", "model", "effort", "session", "profiles")]
+    for role in roles:
+        entry = resolve(data, role)
+        profiles = sorted(data.get("roles", {}).get(role, {}).get("profiles", {}))
+        rows.append((role, entry.get("model") or "(none)", entry.get("effort") or "-",
+                     entry["session"], ", ".join(profiles) or "-"))
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
+                     for row in rows)
+
+
+def report(harness):
+    """Print the election and anything wrong with it. 1 if it is not ready."""
+    data, roles = load(harness)
+    errors, warnings = problems(data, roles)
+    if not errors:
+        print(table(data, roles))
+    for line in warnings:
+        print(f"warning: {line}")
+    for line in errors:
+        print(f"NOT READY: {line}")
+    if errors:
+        print("Elect a model for every role in board/models.json, or with "
+              "'models.py set --default-model M --model ROLE=M'.")
+    return 1 if errors else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for name in ("show", "check", "get", "set"):
+        part = sub.add_parser(name)
+        part.add_argument("--harness", help="where the harness is installed; default: this script's parent")
+        if name == "get":
+            part.add_argument("role")
+            part.add_argument("--profile")
+        if name == "set":
+            part.add_argument("--default-model")
+            part.add_argument("--model", action="append", default=[], metavar="ROLE=MODEL")
+            part.add_argument("--effort", action="append", default=[], metavar="ROLE=EFFORT")
+    args = parser.parse_args(argv)
+    harness = harness_dir(args.harness)
+    if args.action == "get":
+        data, roles = load(harness)
+        if args.role not in roles:
+            raise SystemExit(f"'{args.role}' is not a role; the roles are: {', '.join(roles)}")
+        try:
+            print(json.dumps(resolve(data, args.role, args.profile), indent=2, sort_keys=True))
+        except KeyError as exc:
+            raise SystemExit(exc.args[0])
+        return 0
+    if args.action == "set":
+        data, roles = load(harness)
+        save(harness, assign(data, roles, args.default_model, args.model, args.effort))
+    status = report(harness)
+    return 0 if args.action == "show" else status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Install or update the harness inside a project.
 
-    install.py DEST
+    install.py DEST [--default-model M] [--model ROLE=M ...] [--effort ROLE=E ...]
 
 Copies roles/ and tools/ into DEST, replacing what is there, and creates
 DEST/board/ from the templates. Files that already exist under DEST/board/
 are never touched: the board belongs to the project. DEST/SOURCE.json
 records which commit of the harness was installed.
+
+Installing includes electing a model for every role. Give the choices here
+or write them in DEST/board/models.json (see models.py for the format).
+The install reports NOT READY, and exits 1, until every role has a model.
+Choices given here are added to an election that already exists; nothing
+else in it is changed.
 
 The files are copied, not linked, so the project keeps working without a
 network and nothing outside the project can change what its agents read.
@@ -14,12 +20,16 @@ This script reads its own checkout only; it never pulls or pushes.
 
 Standard library only.
 """
+import argparse
 import json
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import models  # noqa: E402
 
 SOURCE = Path(__file__).resolve().parent.parent
 SKIP = shutil.ignore_patterns("__pycache__", "*.pyc")
@@ -63,14 +73,23 @@ def install(dest):
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1 or argv[0].startswith("-"):
-        print(__doc__)
-        return 2
-    created, kept, commit, dirty = install(argv[0])
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("dest", metavar="DEST")
+    parser.add_argument("--default-model", help="the model for every role not given its own")
+    parser.add_argument("--model", action="append", default=[], metavar="ROLE=MODEL")
+    parser.add_argument("--effort", action="append", default=[], metavar="ROLE=EFFORT")
+    args = parser.parse_args(argv)
+    chosen = (args.default_model, args.model, args.effort)
+    _, source_roles = models.load(SOURCE)
+    models.assign({}, source_roles, *chosen)          # refuse a bad choice before copying anything
+    created, kept, commit, dirty = install(args.dest)
     print(f"roles and tools replaced; board: {created} files created, {kept} existing files kept")
     print(f"installed from commit {commit}" + (" with uncommitted changes" if dirty else ""))
-    return 0
+    harness = Path(args.dest).resolve()
+    if any(chosen):
+        data, roles = models.load(harness)
+        models.save(harness, models.assign(data, roles, *chosen))
+    return models.report(harness)
 
 
 if __name__ == "__main__":
