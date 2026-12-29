@@ -8,9 +8,9 @@ does not depend on any one model or agent tool: the roles are plain text,
 the state is plain files, and the tools use only the Python standard
 library.
 
-**Status: early draft.** This first stage has the board, the role prompts
-and the guard tools. You start each role by hand or from your own
-scheduler. A runner that starts roles on a schedule with any agent
+**Status: early draft.** This first stage has the board, the role prompts,
+the guard tools, notifications to the human and a status page. You start
+each role by hand or from your own scheduler. A runner that starts roles on a schedule with any agent
 command-line tool is the next stage. See [docs/design.md](docs/design.md).
 
 ## The idea
@@ -43,9 +43,11 @@ says so. More roles do not fix these. Three mechanisms do.
 | `board/` | Templates for the board. Installed once; then owned by the project. |
 | `roles/` | One prompt per role, the rules every role shares, and the table of who may write what. |
 | `tools/guard.py` | The machine and repository check. Run it from cron. |
+| `tools/notify.py` | Reaches the human when a decision or an intervention is needed. |
+| `tools/status.py` | Writes the status page: what needs you, what has happened, where things stand. |
 | `tools/job.py` | Starts a long computation so its output and fate are recorded. |
 | `tools/check_writes.py` | Checks that a role changed only what it may change. |
-| `tools/install.py` | Copies the harness into a project and records which model holds each role. |
+| `tools/install.py` | Copies the harness into a project, and records which model holds each role and how the human is reached. |
 | `tools/models.py` | Shows, checks and changes that election of models. |
 | `tests/` | Tests for the tools, each with a case that must fail. |
 | `docs/design.md` | Why it is built this way, and what comes next. |
@@ -59,7 +61,8 @@ says so. More roles do not fix these. Three mechanisms do.
 | [Direction review](roles/direction-review.md) | When a bet ends, and weekly | The direction, the obligations, the bets |
 | [Verifier](roles/verifier.md) | When a result is submitted | The ledger of checked results |
 | [Obstruction hunter](roles/obstruction-hunter.md) | Before a main bet, and when it stalls | Why the method may not work |
-| [Literature scout](roles/literature-scout.md) | Daily at most | New public work on the problem |
+| [Literature watch](roles/literature-watch.md) | Daily at most | A list of what has newly appeared, unjudged |
+| [Literature scout](roles/literature-scout.md) | When the watch finds something, and weekly | Whether new public work bears on the problem |
 | [Adjacent-problems researcher](roles/adjacent-problems.md) | Several times a week | Methods from other problems, each with a test |
 | [Resource manager](roles/resource-manager.md) | On a guard warning, and daily | Limits, clean-up, budget notes |
 | [Briefer](roles/briefer.md) | Daily | One screen for the human |
@@ -68,18 +71,38 @@ says so. More roles do not fix these. Three mechanisms do.
 The human signs off each main bet and each change to the harness, and
 reads the brief.
 
+## Recommended models
+
+As of December 2026, from one project's use. Models change every few
+months; treat this as a starting point and update it.
+
+| Role | Recommended | Why |
+|---|---|---|
+| Lead mathematician | GPT 6.3 Astra, at effort xhigh or higher | Not Claude Opus 5.6 for this role: in our use its safeguards often blocked ordinary mathematical work. |
+| Roles that check the lead: drift check, direction review, verifier, obstruction hunter | The latest Claude Fable | A different model family from the lead, so the two do not share their mistakes. |
+| Literature scout, adjacent-problems researcher | The strongest mathematical model you have | Judging whether someone else's work overlaps yours is as hard as the research itself. |
+| Literature watch | A small, cheap model | It lists what is new and judges nothing. |
+| Resource manager, briefer, harness evaluator | No recommendation yet | |
+
 ## Install
 
-Installing copies the harness into the project and elects a model for
-every role. From a checkout of this repository:
+Installing copies the harness into the project and settles two things:
+which model holds each role, and how the human is reached. From a checkout
+of this repository:
 
     python3 tools/install.py /path/to/project/harness \
-        --default-model model-b --model lead=model-a --effort lead=high
+        --default-model model-b --model lead=model-a --effort lead=high \
+        --notify ntfy --notify-to ~/.config/harness/ntfy-topic
 
-Here `model-a` does the mathematics and `model-b` holds every other role,
-including the ones that check the lead. Any role can be given its own
-model. The install reports `NOT READY` until every role has one, and warns
-when a role that checks the lead runs on the lead's own model.
+The install reports `NOT READY` until every role has a model and a way to
+reach the human has been chosen. Commit the result in the project.
+
+### Models
+
+In the example `model-a` does the mathematics and `model-b` holds every
+other role, including the ones that check the lead. Any role can be given
+its own model, and the install warns when a role that checks the lead runs
+on the lead's own model.
 
 The election is kept in `harness/board/models.json`, which only the human
 may change. A role can have named profiles there, for example a costly
@@ -89,17 +112,56 @@ model that was chosen.
 
     python3 harness/tools/models.py show
 
-Commit the result in the project. Then:
+### Reaching the human
+
+Any role that needs a decision or an intervention writes an `ALERT-` file
+in the inbox. A script turns each one into a message to you, and repeats
+it daily until someone moves the file to `inbox/done/`. The guard sends
+machine alerts (disk, memory, lost jobs) the same way.
+
+[ntfy](https://ntfy.sh) is the recommended method: it sends a push
+notification to your phone. Choose a long random topic name, subscribe to
+it in the ntfy app, and put the name in a file outside the repository.
+Whoever knows the topic can read what is sent to it. Other methods are
+`command` (any command, for mail, chat or another service), `file` and
+`none`.
+
+    python3 harness/tools/notify.py test
+
+Send the test and confirm that it arrives. Then run the two scripts from
+cron, for example every five minutes:
+
+    python3 harness/tools/guard.py --config harness/board/guard.json --quiet --notify --log harness/board/metrics/guard.jsonl
+    python3 harness/tools/notify.py sweep
+
+A message passes through a service you do not control, so by default it
+carries kinds and counts only ("2 requests are waiting for you"), with no
+names, paths or text from the project. `notify.py setup --detail full`
+adds the first line of each alert.
+
+### Seeing where things stand
+
+    python3 harness/tools/status.py
+
+writes `harness/board/STATUS.md`: what is waiting for you, what has
+happened since your last check-in, the direction, the bets, the ledger, the
+state of the machine and who holds each role. It is built by rule from the
+board and from git, with no model involved. Read it on your code host or
+in any Markdown viewer; `--html FILE` also writes one self-contained page.
+The planner, resource manager and briefer rebuild it at the end of their
+runs.
+
+When you have read it, run `status.py checkin`. The next page then shows
+what has changed since that moment. Put the page's address in
+`notify.py setup --status-url` and a notification opens it.
+
+### First steps
 
 1. Fill in `harness/board/GOAL.md`, `RULES.md` and `OBLIGATIONS.md`.
-2. Set the limits in `harness/board/guard.json` and run the guard from
-   cron, for example every five minutes:
-
-       python3 harness/tools/guard.py --config harness/board/guard.json --quiet --on-alert /path/to/notify
-
+2. Set the limits in `harness/board/guard.json`.
 3. Write the first bet: copy `harness/board/bets/TEMPLATE/` and fill in the
    card. Name it in `DIRECTION.md`.
-4. Start a role by giving any agent this instruction:
+4. Start a role by giving the model you chose for it this instruction:
 
    > You are the lead mathematician of this project. Read
    > `harness/roles/lead.md` and do one session.

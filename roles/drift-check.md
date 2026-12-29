@@ -3,7 +3,8 @@
 **Runs:** after every lead session, or every few hours when the lead runs
 as a persistent session. It should take minutes and cost little.
 **May write:** `board/bets/*/log.md` (one verdict line), the "Standing
-corrections" section of `board/DIRECTION.md`, `board/inbox/`.
+corrections" section of `board/DIRECTION.md`, `board/inbox/`,
+`board/STATUS.md`.
 **Does no mathematics.**
 
 First read [COMMON.md](COMMON.md).
@@ -40,3 +41,5 @@ Then append one line to the bet's log:
 
 Do not change the card, the budget or the direction. That is the direction
 review's job.
+
+End every run with `tools/status.py`, which rewrites the status page.

@@ -28,6 +28,9 @@ board and your memory disagree, the board is right.
   your final message. Trouble includes a disk filling up, a budget about to
   run out, a flaw in a result the ledger calls verified, and an instruction
   you believe is wrong. Do this even if nobody asked, and do not soften it.
+  An `ALERT-` file is how the human is reached: a script sends them a
+  message for each one, and again each day until the file is moved to
+  `board/inbox/done/`. Write its first line so that it makes sense alone.
 - **Write early.** Create your output file in the first minutes and keep
   adding to it. If a run is cut short, the first line of the file says
   `INCOMPLETE` and what is missing.

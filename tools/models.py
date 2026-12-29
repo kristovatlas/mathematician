@@ -151,16 +151,22 @@ def assign(data, roles, default_model=None, models=(), efforts=()):
     return data
 
 
-def table(data, roles):
-    rows = [("role", "model", "effort", "session", "profiles")]
+def rows(data, roles):
+    """A header and one row per role: role, model, effort, session, profiles."""
+    out = [("role", "model", "effort", "session", "profiles")]
     for role in roles:
         entry = resolve(data, role)
         profiles = sorted(data.get("roles", {}).get(role, {}).get("profiles", {}))
-        rows.append((role, entry.get("model") or "(none)", entry.get("effort") or "-",
-                     entry["session"], ", ".join(profiles) or "-"))
-    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
-    return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
-                     for row in rows)
+        out.append((role, entry.get("model") or "(none)", entry.get("effort") or "-",
+                    entry["session"], ", ".join(profiles) or "-"))
+    return out
+
+
+def table(data, roles):
+    lines = rows(data, roles)
+    widths = [max(len(line[i]) for line in lines) for i in range(len(lines[0]))]
+    return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip()
+                     for line in lines)
 
 
 def report(harness):

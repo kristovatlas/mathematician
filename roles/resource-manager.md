@@ -3,7 +3,7 @@
 **Runs:** when `tools/guard.py` reports a warning or an alert, and once a
 day. Most of the watching is done by the guard script; you are called when
 a decision is needed.
-**May write:** `board/metrics/`, `board/inbox/`.
+**May write:** `board/metrics/`, `board/inbox/`, `board/STATUS.md`.
 
 First read [COMMON.md](COMMON.md).
 
@@ -28,6 +28,7 @@ budget, and tell the human plainly when only they can fix it.
      starved and which is overspending.
 3. Write `board/inbox/resources-<date>.md`, and append one line to
    `board/metrics/resources.jsonl`.
+4. Run `tools/status.py`, which rewrites the status page.
 
 ## Rules of this role
 

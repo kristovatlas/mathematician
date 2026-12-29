@@ -2,6 +2,7 @@
 """Install or update the harness inside a project.
 
     install.py DEST [--default-model M] [--model ROLE=M ...] [--effort ROLE=E ...]
+                    [--notify ntfy|command|file|none] [--notify-to VALUE]
 
 Copies roles/ and tools/ into DEST, replacing what is there, and creates
 DEST/board/ from the templates. Files that already exist under DEST/board/
@@ -13,6 +14,11 @@ or write them in DEST/board/models.json (see models.py for the format).
 The install reports NOT READY, and exits 1, until every role has a model.
 Choices given here are added to an election that already exists; nothing
 else in it is changed.
+
+Installing also includes choosing how the human is reached when a decision
+or an intervention is needed (see notify.py). --notify-to is a file holding
+the topic for ntfy, the command for command, the file for file. Until a
+method is chosen the install is NOT READY as well; "none" is a choice.
 
 The files are copied, not linked, so the project keeps working without a
 network and nothing outside the project can change what its agents read.
@@ -30,6 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import models  # noqa: E402
+import notify  # noqa: E402
 
 SOURCE = Path(__file__).resolve().parent.parent
 SKIP = shutil.ignore_patterns("__pycache__", "*.pyc")
@@ -78,10 +85,14 @@ def main(argv=None):
     parser.add_argument("--default-model", help="the model for every role not given its own")
     parser.add_argument("--model", action="append", default=[], metavar="ROLE=MODEL")
     parser.add_argument("--effort", action="append", default=[], metavar="ROLE=EFFORT")
+    parser.add_argument("--notify", choices=notify.METHODS, help="how the human is reached")
+    parser.add_argument("--notify-to", metavar="VALUE",
+                        help="ntfy: a file holding the topic; command: the command; file: the file")
     args = parser.parse_args(argv)
     chosen = (args.default_model, args.model, args.effort)
     _, source_roles = models.load(SOURCE)
     models.assign({}, source_roles, *chosen)          # refuse a bad choice before copying anything
+    notify.configure({}, args.notify, args.notify_to)
     created, kept, commit, dirty = install(args.dest)
     print(f"roles and tools replaced; board: {created} files created, {kept} existing files kept")
     print(f"installed from commit {commit}" + (" with uncommitted changes" if dirty else ""))
@@ -89,7 +100,13 @@ def main(argv=None):
     if any(chosen):
         data, roles = models.load(harness)
         models.save(harness, models.assign(data, roles, *chosen))
-    return models.report(harness)
+    if args.notify:
+        notify.save(harness, notify.configure(notify.load(harness), args.notify, args.notify_to))
+    not_ready = models.report(harness)
+    not_ready = notify.report(harness) or not_ready
+    if not not_ready:
+        print("ready. Send a test message with 'notify.py test' and confirm that it arrives.")
+    return not_ready
 
 
 if __name__ == "__main__":

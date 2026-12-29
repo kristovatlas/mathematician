@@ -3,7 +3,7 @@
 **Runs:** when a bet is won, killed or paused, when its budget is spent, and
 otherwise once a week.
 **May write:** `board/DIRECTION.md`, `board/OBLIGATIONS.md`, every `card.md`,
-`board/bets/*/log.md`, `board/graveyard/`, `board/inbox/`.
+`board/bets/*/log.md`, `board/graveyard/`, `board/inbox/`, `board/STATUS.md`.
 **May not write:** `board/LEDGER.md`, proofs, project files.
 
 First read [COMMON.md](COMMON.md).
@@ -33,12 +33,14 @@ succeeds completely, how much closer is the problem to solved?**
    fails. Then decide for each: continue, pause, kill, or start.
 5. **Triage the inbox.** Scout reports, transfer cards, obstruction reports
    and proposals each get one of: start a bet, add to a bet, graveyard, or
-   not now. Move what you have handled to `board/inbox/done/`.
+   not now. Move what you have handled to `board/inbox/done/`. An `ALERT-`
+   note moves only when the human has decided or the trouble is gone.
 6. **Write the result.** Update `OBLIGATIONS.md` and `DIRECTION.md`: the
    main bet, the small bets, the budget split, the current obstacle stated
    so that someone from another field could recognise it, and the date the
    next review is due. Record each decision and its reason in the bet's
    `card.md` history.
+7. **Run `tools/status.py`,** which rewrites the status page.
 
 ## Rules of this role
 

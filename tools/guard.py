@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the machine and the repository for trouble, and say so loudly.
 
-    guard.py [--config FILE] [--log FILE] [--on-alert COMMAND] [--quiet]
+    guard.py [--config FILE] [--log FILE] [--notify] [--on-alert COMMAND] [--quiet]
 
 Run it from cron every few minutes. It checks:
 
@@ -16,8 +16,9 @@ Exit status: 0 all clear, 1 warning, 2 alert. A check that cannot run on
 this system is printed as "skip", never silently passed. The guard reports;
 it never stops a process or deletes a file.
 
---on-alert runs COMMAND with the report on standard input when the result
-is an alert, for example a script that sends you a notification.
+--notify tells the human of an alert by the method chosen at install (see
+notify.py), each kind of alert at most once per reminder period. --on-alert
+runs COMMAND with the report on standard input when the result is an alert.
 
 Paths in the config file are taken relative to that file. Standard library
 only.
@@ -35,6 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import job  # noqa: E402
+import notify  # noqa: E402
 
 RANK = {"ok": 0, "skip": 0, "warn": 1, "alert": 2}
 
@@ -326,6 +328,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config")
     parser.add_argument("--log", help="append one JSON line per run to this file")
+    parser.add_argument("--notify", action="store_true",
+                        help="tell the human of an alert by the method chosen at install")
+    parser.add_argument("--harness", help="with --notify: where the harness is installed; "
+                                          "default: this script's parent")
     parser.add_argument("--on-alert", help="command to run, report on stdin, when the result is an alert")
     parser.add_argument("--quiet", action="store_true", help="print only when something is wrong")
     args = parser.parse_args(argv)
@@ -336,6 +342,19 @@ def main(argv=None):
     if args.log:
         with open(args.log, "a") as handle:
             handle.write(json.dumps({"ts": job.now_iso(), "level": overall, "findings": findings}) + "\n")
+    if overall == "alert" and args.notify:
+        harness = notify.harness_dir(args.harness)
+        alerts = [f for f in findings if f["level"] == "alert"]
+        kinds = sorted({f["check"] for f in alerts})
+        contact = notify.load(harness)
+        message = "Machine alert: " + ", ".join(kinds) + "."
+        if contact.get("detail") == "full":
+            message += "".join(f"\n- {f['check']}: {f['message']}" for f in alerts[:10])
+        try:
+            notify.send(harness, f"{contact['label']}: machine alert", message, priority=4,
+                        kind="alert", keys=[f"guard:{kind}" for kind in kinds])
+        except notify.NotifyError as exc:
+            print(f"guard: could not tell the human: {exc}", file=sys.stderr)
     if overall == "alert" and args.on_alert:
         try:
             subprocess.run(shlex.split(args.on_alert), input=text.encode(), timeout=60, check=True)

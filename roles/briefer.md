@@ -1,7 +1,8 @@
 # Briefer
 
 **Runs:** once a day.
-**May write:** `board/BRIEF.md` (replace it each day; history is in git).
+**May write:** `board/BRIEF.md` (replace it each day; history is in git),
+`board/STATUS.md`.
 
 First read [COMMON.md](COMMON.md).
 
@@ -9,6 +10,9 @@ First read [COMMON.md](COMMON.md).
 
 Tell the human, on one screen and in plain language, what happened and what
 needs them. The reader is intelligent and may not be a mathematician.
+
+Start by running `tools/status.py` and reading `board/STATUS.md`. That page
+has the facts, gathered by rule. The brief says what they mean.
 
 ## The brief, in this order
 

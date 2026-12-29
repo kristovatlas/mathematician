@@ -12,7 +12,10 @@ one mechanism here that answers it.
 | Effort goes to removing one case out of very many. | The card's closing argument: if this fully succeeds, what is left? Bets are compared with each other on that. |
 | Work piles up unreviewed in scratch directories. | Nothing counts until the verifier enters it in the ledger. The guard counts untracked files and unpushed commits. |
 | A long computation finishes and its output is gone. | `job.py` sends output to a file and records the job. The guard reports jobs that died and processes whose output nobody reads. |
-| The disk fills, or memory runs out, and nobody tells the human. | The guard is a script on a timer with an alert command. Every role is told to raise trouble in the first line. |
+| The disk fills, or memory runs out, and nobody tells the human. | The guard is a script on a timer that messages the human. Every role is told to raise trouble in the first line. |
+| A decision waits for the human, who does not know it. | Every request to the human is a file in the inbox. A script sends a message for each and repeats it daily until it is resolved. |
+| To learn the state of the project the human must scroll through a session. | A status page, rebuilt by rule from the board and from git, with a section for what changed since the last check-in. |
+| A cheap model is asked whether new outside work matters, and says no. | Noticing and judging are separate roles. A cheap model lists what is new; the strongest mathematical model decides whether it bears on the problem. |
 | More agents are started than the machine can run. | The resource manager sets a limit from measured load. |
 | Status reports go stale and disagree. | One board. The briefer reports only what is on it. |
 | Errors survive because the author checked the work. | A separate verifier, on a different model where possible. |
@@ -93,6 +96,23 @@ The harness evaluator proposes at most one structural change a week, and
 the human approves it. Tuning the wording of prompts against a week's
 results would fit the harness to noise.
 
+## The human
+
+The human is scarce and is not always a mathematician. The harness asks
+three things of them: sign off each main bet, approve each change to the
+harness, and answer requests. Everything else is arranged so that they can
+ignore the project for days and lose nothing.
+
+- **Being reached.** How they are reached is chosen at install. Requests
+  are files, so none is lost if a message fails, and an open request is
+  repeated until it is resolved.
+- **Looking in.** The status page answers "what needs me, and what has
+  happened since I last looked" without a session. It is produced by a
+  script because a summary written by a model tends to report effort as
+  progress.
+- **What a message may say.** A notification crosses a service outside the
+  project, so by default it names nothing from the project.
+
 ## Keeping a private project private
 
 A project that installs the harness may be private while the harness is
@@ -119,6 +139,9 @@ before anything is sent here.
   it, and the message says so.
 - The guard measures untracked files and unpushed commits. Work hidden by
   ignore rules is not counted.
+- The human cannot yet answer a request from the notification itself; they
+  answer through any agent session, or by editing the board.
+- The status page is as fresh as its last run. It says when it was built.
 - A role checks for itself that it is the model that was chosen. Until the
   runner starts the roles, nothing outside the role enforces it.
 - The role prompts have not yet been tried over a long run.

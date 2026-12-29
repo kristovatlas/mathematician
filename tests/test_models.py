@@ -14,8 +14,10 @@ ROLES = sorted(json.loads((ROOT / "roles" / "permissions.json").read_text()))
 
 
 def run_install(dest, *args):
-    return subprocess.run([sys.executable, str(ROOT / "tools" / "install.py"), str(dest), *args],
-                          capture_output=True, text=True, timeout=60)
+    """Install with the contact method already chosen, so these tests see
+    the election of models alone."""
+    return subprocess.run([sys.executable, str(ROOT / "tools" / "install.py"), str(dest),
+                           "--notify", "none", *args], capture_output=True, text=True, timeout=60)
 
 
 def run_models(dest, *args):
@@ -44,7 +46,7 @@ class ElectionAtInstallTest(unittest.TestCase):
                            "--effort", "lead=high")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertNotIn("NOT READY", done.stdout)
-        self.assertNotIn("warning", done.stdout)
+        self.assertNotIn("same model", done.stdout)
         data = self.election()
         self.assertEqual(models.resolve(data, "lead")["model"], "model-a")
         self.assertEqual(models.resolve(data, "lead")["effort"], "high")
@@ -61,12 +63,12 @@ class ElectionAtInstallTest(unittest.TestCase):
     def test_same_model_for_lead_and_checkers_warns(self):
         done = run_install(self.dest, "--default-model", "model-a")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("warning", done.stdout)
+        self.assertIn("same model", done.stdout)
         self.assertIn("verifier", done.stdout)
         done = run_install(self.dest, "--model", "lead=Model-A ")        # same name, differently typed
-        self.assertIn("warning", done.stdout)
+        self.assertIn("same model", done.stdout)
         done = run_install(self.dest, "--model", "lead=model-c")
-        self.assertNotIn("warning", done.stdout)
+        self.assertNotIn("same model", done.stdout)
 
     def test_update_keeps_the_election_and_adds_to_it(self):
         run_install(self.dest, "--default-model", "model-b", "--model", "lead=model-a")
@@ -133,6 +135,13 @@ class ProblemsTest(unittest.TestCase):
                 spoil(data)
                 errors, _ = models.problems(data, ROLES)
                 self.assertTrue(errors, name)
+
+    def test_model_names_with_spaces_stay_whole(self):
+        data = self.good()
+        data["roles"]["lead"]["model"] = "Big Model 6.3"
+        row = [r for r in models.rows(data, ROLES) if r[0] == "lead"][0]
+        self.assertEqual(row[1], "Big Model 6.3")
+        self.assertIn("Big Model 6.3", models.table(data, ROLES))
 
     def test_empty_field_falls_back_to_default(self):
         data = self.good()

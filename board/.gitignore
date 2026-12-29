@@ -1,1 +1,5 @@
+# written by the tools on this machine; not part of the record
 metrics/guard.jsonl
+metrics/notify-state.json
+metrics/notifications.jsonl
+metrics/checkin.json

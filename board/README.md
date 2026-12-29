@@ -18,6 +18,8 @@ it and ends by writing to it. Sessions come and go; this is what persists.
 | `BRIEF.md` | Today's one-screen summary for the human | Briefer |
 | `guard.json` | Limits for `tools/guard.py` | Human |
 | `models.json` | Which model holds each role | Human |
+| `notify.json` | How the human is reached | Human |
+| `STATUS.md` | The status page, rebuilt by `tools/status.py` | Scripts |
 
 The lanes are enforced by `tools/check_writes.py` from
 `roles/permissions.json`.

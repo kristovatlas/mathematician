@@ -7,6 +7,11 @@ Append-only records, one JSON object per line.
 | `guard.jsonl` | `tools/guard.py --log` | guard run (machine-local; not in git) |
 | `resources.jsonl` | resource manager | daily summary of machine and budget |
 | `runs.jsonl` | whoever starts a role | role run: role, model, start, end, tokens, bet |
+| `watch.jsonl` | literature watch | watch run: when, items found |
+| `notifications.jsonl` | `tools/notify.py` | message to the human, sent or failed (machine-local; not in git) |
+
+`notify-state.json` and `checkin.json` are working files of the tools, also
+machine-local.
 
 What to watch, and what each one cannot tell you:
 
