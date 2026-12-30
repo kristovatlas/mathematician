@@ -66,6 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import bets  # noqa: E402
 import board  # noqa: E402
+import runrecord  # noqa: E402
 
 try:
     import fcntl
@@ -80,7 +81,8 @@ MESSAGE_BYTES = 3500        # ntfy turns a message over 4,096 bytes into an atta
 TITLE_CHARS = 200
 CLEARED_SECONDS = 3600      # a machine trouble gone this long is forgotten, so a return is new
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
-PLURAL = {"request": "requests", "bet to sign off": "bets to sign off", "setting to repair": "settings to repair"}
+PLURAL = {"request": "requests", "bet to sign off": "bets to sign off", "setting to repair": "settings to repair",
+          "stopped runner": "stopped runners", "role held back": "roles held back"}
 
 
 class NotifyError(Exception):
@@ -398,6 +400,13 @@ def waiting(harness, now=None):
                 found.append((f"signoff:{bet}", "bet to sign off", f"main bet {bet} ({current['title']}): {why}"))
     except SystemExit as exc:
         found.append(("gates:unreadable", "setting to repair", str(exc)))
+    runner = runrecord.read_state(harness)
+    if runner["halted"]:
+        found.append(("runner:halted", "stopped runner", f"the runner has stopped: {runner['halted']['why']}"))
+    if runner["not_ready"]:
+        found.append(("runner:not-ready", "setting to repair", f"the runner cannot start: {runner['not_ready'][0]}"))
+    for role, (why, _) in runrecord.held(runner, time.time() if now is None else now).items():
+        found.append((f"runner:held:{role}", "role held back", f"{role} is held back: {why}"))
     return found
 
 
@@ -411,7 +420,8 @@ def sweep(harness, now=None):
     keys = [key for key, _, _ in items]
 
     def forget(state):
-        for key in [k for k in state if k.startswith(("inbox:", "signoff:", "gates:")) and k not in keys]:
+        for key in [k for k in state if k.startswith(("inbox:", "signoff:", "gates:", "runner:halted",
+                                                      "runner:not-ready", "runner:held:")) and k not in keys]:
             del state[key]
 
     try:

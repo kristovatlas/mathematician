@@ -40,7 +40,8 @@ outside its lane. Whatever the table says, no role may change roles/,
 tools/ or SOURCE.json, no role may change or remove a request to the human
 (inbox/ALERT-*) once it exists, and no role may put a link where a file
 belongs. The status page and the tools' machine-local records are not
-checked.
+checked, and what the runner's sessions printed (board/metrics/sessions/)
+is not read.
 
 How the files of the harness are compared. Every file of the installed
 harness is read from disk and compared, byte for byte, with the last
@@ -89,12 +90,15 @@ from pathlib import Path  # noqa: E402
 PROTECTED = ("roles/", "tools/", "SOURCE.json")
 PARTS = ("board", "roles", "tools", "SOURCE.json")
 NOT_CHECKED = ("board/STATUS.md", "board/metrics/guard.jsonl", "board/metrics/notify-state.json",
-               "board/metrics/notifications.jsonl", "board/metrics/checkin.json")
+               "board/metrics/notifications.jsonl", "board/metrics/checkin.json", "board/metrics/runs.jsonl",
+               "board/metrics/runner-state.json")
+SESSION_OUTPUT = "board/metrics/sessions"   # what the runner's sessions printed; it can be large, and is not read
 REQUEST = re.compile(r"board/inbox/alert[^/]*\Z", re.I)
 # what the tools leave beside those records while they write them, and this check's own record of
 # how the files stood when a session began
 LOCAL = re.compile(r"board/metrics/(notify-state\.json\.lock|session-[A-Za-z0-9_-]+\.json"
-                   r"|(notify-state\.json|guard\.jsonl|session-[A-Za-z0-9_-]+\.json)\.\d+\.tmp)\Z")
+                   r"|runner\.lock|runner-state\.json\.lock"
+                   r"|(notify-state\.json|guard\.jsonl|session-[A-Za-z0-9_-]+\.json|runner-state\.json)\.\d+\.tmp)\Z")
 LINK = "a link, and a role writes ordinary files"
 
 
@@ -293,6 +297,9 @@ def on_disk(top, prefix):
                 nested.append(relative(folder))
                 dirs[:] = [name for name in dirs if name != b".git"]
                 files = [name for name in files if name != b".git"]
+            if relative(folder) == prefix + os.path.dirname(SESSION_OUTPUT):
+                dirs[:] = [name for name in dirs if name != os.path.basename(SESSION_OUTPUT).encode()
+                           or os.path.islink(os.path.join(folder, name))]
             for name in dirs:
                 if os.path.islink(os.path.join(folder, name)):
                     found[relative(os.path.join(folder, name))] = os.path.join(folder, name)

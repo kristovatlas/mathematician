@@ -1,0 +1,10 @@
+{
+  "enabled": false,
+  "launchers": {},
+  "minutes": 60,
+  "day": {"sessions": 24, "minutes": 480},
+  "roles": {},
+  "retry_minutes": 15,
+  "strikes": 3,
+  "limit_wait_minutes": 60
+}

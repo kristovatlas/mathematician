@@ -1,0 +1,1170 @@
+#!/usr/bin/env python3
+"""Start the roles that are due, one session at a time.
+
+    run.py once   [--harness DIR]
+    run.py loop   [--every SECONDS] [--harness DIR]
+    run.py check  [--harness DIR]
+    run.py start ROLE [--profile NAME] [--harness DIR]
+    run.py stop   [ROLE] [--now] [--harness DIR]
+    run.py resume [ROLE] [--harness DIR]
+
+"once" is one pass, made to be called by a timer every few minutes.
+
+1. It runs the guard and the sweep and rewrites the status page, as
+   "guard.py --log --notify", "notify.py sweep" and "status.py" would. One
+   scheduled command is therefore enough for a project.
+2. If the runner is enabled and no session is running, it asks the queue
+   (the one "status.py queue" prints) which roles are due, takes the first
+   it may start, and starts that role's model with the role's instructions.
+3. When the session ends, or its time is up, it holds what the session
+   changed against the role's lane, writes one line about the run, and
+   tells the human what needs them.
+
+Only one session runs at a time in a project. A pass that finds one
+running does step 1 and leaves. "loop" makes a pass, waits and makes
+another, for use without a timer. "check" starts nothing: it prints
+whether the settings can be used and what the next pass would do. "start"
+runs one role now, whether or not it is due. "stop" keeps the runner from
+starting anything, or one role from being started, until "resume"; with
+--now it also ends the session that is running.
+
+Order. Roles that check work go before roles that do work, and the lead
+goes last: resource-manager, drift-check, direction-review, verifier,
+obstruction-finder, then the others by name, then lead. "order" in the
+settings puts roles in front of that.
+
+Settings are in board/runner.json, which only the human changes:
+
+    {
+      "enabled": true,
+      "launchers": {
+        "NAME": {
+          "argv": ["program", "--model", "{model}", "--effort", "{effort}"],
+          "env": {"NAME": "value"},
+          "limit": "a pattern that the end of the output matches when a usage limit was reached",
+          "refused": "a pattern that it matches when the model declined the task",
+          "usage": "last-json",
+          "count": ["input_tokens", "output_tokens"]
+        }
+      },
+      "minutes": 60,
+      "day": {"sessions": 24, "minutes": 480, "tokens": 0},
+      "roles": {"lead": {"minutes": 240, "day": {"sessions": 6}}},
+      "order": [],
+      "retry_minutes": 15,
+      "strikes": 3,
+      "limit_wait_minutes": 60,
+      "logs": "",
+      "keep_logs": 200,
+      "status_html": ""
+    }
+
+A launcher is a way to start a model's command-line tool so that it reads
+one prompt, works without a person, and exits. A role uses the launcher
+that board/models.json names in its "command" field. A role with no
+launcher is not started by the runner: it stays for the human to start.
+
+In "argv", {model}, {effort}, {profile}, {role}, {minutes} and {harness}
+are filled in from the election and the run. The instructions are passed
+on standard input, unless an item holds {prompt_file} (the path of a file
+that holds them) or {prompt} (the text itself). An item that is nothing
+but a placeholder with nothing to put in it is left out, together with the
+option before it. The program is started at the top of the project, with
+MATHEMATICIAN_ROLE and MATHEMATICIAN_HARNESS in its environment. What the
+tool is allowed to do without asking is decided by the options you give it
+here; the runner adds none.
+
+Limits on spending. "minutes" is the longest one session may run; a role
+can have its own. "day" caps the sessions started, the minutes run and the
+tokens reported in any 24 hours, for the project and, under "roles", for
+one role. Sessions and minutes are measured by the runner. Tokens are what
+the tool printed, if the launcher says how to find it: with "usage":
+"last-json" the runner takes the "usage" object of the last line of output
+that is a JSON object, and adds up the fields named in "count".
+
+What happens when a run goes badly.
+- A run that leaves its role still due and makes no commit got nowhere.
+  The role waits "retry_minutes", then twice that, and after "strikes" such
+  runs in a row it is held back for a day and the human is told.
+- When the end of the output matches "limit", the launcher waits
+  "limit_wait_minutes", doubling each time up to eight times that. A role
+  that has a profile called "fallback" in board/models.json runs with that
+  profile meanwhile.
+- When it matches "refused", the role's next run uses its "fallback"
+  profile, if it has one.
+- A session that changes roles/, tools/, SOURCE.json or a settings file of
+  the harness stops the runner until the human runs "resume".
+- A runner that is ended from outside leaves its session running. The next
+  pass sees that, starts nothing and tells the human, who ends the session
+  with "stop --now" or waits for it, and then runs "resume".
+
+Run from a checkout of the harness with --harness, and not from the copy
+installed in the project, the runner also compares the installed roles and
+tools with the checkout before every pass and stops if they differ. That
+is the arrangement in which a role cannot change the program that runs it
+without being noticed.
+
+The runner never signs a bet, never closes a request and never pushes or
+pulls. It writes only its own records under board/metrics/, which are not
+in git (see runrecord.py).
+
+Standard library only.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import textio  # noqa: E402
+import board  # noqa: E402
+import check_writes  # noqa: E402
+import guard  # noqa: E402
+import install  # noqa: E402
+import models  # noqa: E402
+import notify  # noqa: E402
+import runrecord  # noqa: E402
+import status  # noqa: E402
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+DEFAULTS = {"enabled": False, "launchers": {}, "minutes": 60, "day": {}, "roles": {}, "order": [],
+            "retry_minutes": 15, "strikes": 3, "limit_wait_minutes": 60, "logs": "", "keep_logs": 200,
+            "status_html": ""}
+LAUNCHER_KEYS = ("argv", "env", "limit", "refused", "usage", "count")
+ROLE_KEYS = ("minutes", "day")
+DAY_KEYS = ("sessions", "minutes", "tokens")
+COUNTED = ("input_tokens", "output_tokens")
+PLACEHOLDERS = ("model", "effort", "profile", "role", "minutes", "harness", "prompt", "prompt_file")
+PLACE = re.compile(r"\{(" + "|".join(PLACEHOLDERS) + r")\}")
+ANY_PLACE = re.compile(r"\{([a-z_]+)\}")
+FIRST = ("resource-manager", "drift-check", "direction-review", "verifier", "obstruction-finder")
+LAST = ("lead",)
+FALLBACK = "fallback"
+# what a session must not change: the prompts, the tools and the settings the human made
+OWN = ("roles", "tools", "SOURCE.json", "board/models.json", "board/runner.json", "board/notify.json",
+       "board/guard.json")
+SIGNOFFS = "board/gates.json"
+MACHINE = ("disk", "memory", "memory stall", "load", "log")    # guard alerts that mean: start nothing more
+GRACE_SECONDS = 20          # between asking a session to end and ending it
+HELD_HOURS = 24
+LIMIT_DOUBLINGS = 3
+TAIL_BYTES = 4000
+USAGE_BYTES = 2**20
+LOG_NAME = re.compile(r"\d{8}T\d{6}Z-[A-Za-z0-9_-]+\.(log|prompt\.md)\Z")
+STOP = {"asked": False}     # set when this process is told to stop
+
+
+class RunnerError(Exception):
+    pass
+
+
+def harness_dir(given=None):
+    return Path(given).resolve() if given else HERE.parent
+
+
+def number(value):
+    return runrecord.number(value)
+
+
+# ---------------------------------------------------------------- settings
+
+def load(harness):
+    """The settings, with the defaults for what is not given."""
+    path = Path(harness) / "board" / "runner.json"
+    settings = json.loads(json.dumps(DEFAULTS))
+    if not path.exists():
+        return settings
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RunnerError(f"{path} cannot be read: {exc}")
+    if not isinstance(found, dict):
+        raise RunnerError(f"{path} must hold one object")
+    unknown = sorted(set(found) - set(DEFAULTS))
+    if unknown:
+        raise RunnerError(f"{path}: unknown setting{'s' if len(unknown) > 1 else ''} " + ", ".join(unknown))
+    settings.update(found)
+    return settings
+
+
+def day_problems(where, caps):
+    if not isinstance(caps, dict):
+        return [f"{where}: must be an object"]
+    found = [f"{where}: unknown limit '{key}'" for key in sorted(set(caps) - set(DAY_KEYS))]
+    found += [f"{where}: {key} must be a number, 0 or more" for key in DAY_KEYS
+              if key in caps and not (number(caps[key]) and caps[key] >= 0)]
+    return found
+
+
+def problems(settings, election, roles):
+    """(errors, warnings) for the settings together with the election."""
+    errors, warnings = [], []
+    if not isinstance(settings["enabled"], bool):
+        errors.append("enabled: must be true or false")
+    launchers = settings["launchers"]
+    if not isinstance(launchers, dict):
+        errors.append("launchers: must be an object")
+        launchers = {}
+    for name, launcher in sorted(launchers.items()):
+        where = f"launcher '{name}'"
+        if not isinstance(launcher, dict):
+            errors.append(f"{where}: must be an object")
+            continue
+        errors += [f"{where}: unknown field '{key}'" for key in sorted(set(launcher) - set(LAUNCHER_KEYS))]
+        argv = launcher.get("argv")
+        if not (isinstance(argv, list) and argv and all(isinstance(item, str) for item in argv) and argv[0]):
+            errors.append(f"{where}: argv must be a list of words, the program first")
+        else:
+            for item in argv:
+                for found in ANY_PLACE.findall(item):
+                    if found not in PLACEHOLDERS:
+                        errors.append(f"{where}: {{{found}}} is not something the runner fills in")
+            if PLACE.search(argv[0]) is None and shutil.which(argv[0]) is None:
+                warnings.append(f"{where}: the program '{argv[0]}' is not found on this machine")
+        for key in ("limit", "refused"):
+            pattern = launcher.get(key, "")
+            try:
+                if not isinstance(pattern, str):
+                    raise re.error("not text")
+                re.compile(pattern)
+            except re.error as exc:
+                errors.append(f"{where}: {key} is not a pattern that can be used: {exc}")
+        if launcher.get("usage", "") not in ("", "last-json"):
+            errors.append(f"{where}: usage must be \"last-json\" or left out")
+        count = launcher.get("count", list(COUNTED))
+        if not (isinstance(count, list) and all(isinstance(item, str) for item in count)):
+            errors.append(f"{where}: count must be a list of field names")
+        env = launcher.get("env", {})
+        if not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+            errors.append(f"{where}: env must be an object of names and text values")
+    for key in ("minutes", "retry_minutes", "limit_wait_minutes"):
+        if not (number(settings[key]) and settings[key] > 0):
+            errors.append(f"{key}: must be a number above 0")
+    for key in ("strikes", "keep_logs"):
+        if not (isinstance(settings[key], int) and not isinstance(settings[key], bool) and settings[key] >= 1):
+            errors.append(f"{key}: must be a whole number, 1 or more")
+    for key in ("logs", "status_html"):
+        if not isinstance(settings[key], str):
+            errors.append(f"{key}: must be text")
+    errors += day_problems("day", settings["day"])
+    if not isinstance(settings["roles"], dict):
+        errors.append("roles: must be an object")
+    else:
+        for role, own in sorted(settings["roles"].items()):
+            if role not in roles:
+                errors.append(f"roles: '{role}' is not a role")
+            elif not isinstance(own, dict):
+                errors.append(f"roles: {role} must be an object")
+            else:
+                errors += [f"roles: {role}: unknown field '{key}'" for key in sorted(set(own) - set(ROLE_KEYS))]
+                if "minutes" in own and not (number(own["minutes"]) and own["minutes"] > 0):
+                    errors.append(f"roles: {role}: minutes must be a number above 0")
+                errors += day_problems(f"roles: {role}: day", own.get("day", {}))
+    if not (isinstance(settings["order"], list) and all(item in roles for item in settings["order"])):
+        errors.append("order: must be a list of roles")
+    by_hand = []
+    for role in roles:
+        own = election.get("roles", {}).get(role, {})
+        names = [None] + sorted(own.get("profiles", {})) if isinstance(own, dict) else [None]
+        for profile in names:
+            entry = models.resolve(election, role, profile)
+            label = role if profile is None else f"{role} profile '{profile}'"
+            command = entry.get("command")
+            if command and command not in launchers:
+                errors.append(f"{label}: board/models.json names the launcher '{command}', which "
+                              f"board/runner.json does not define")
+            elif not command and profile is None:
+                by_hand.append(role)
+            if command and profile is None and entry.get("session") == "persistent":
+                warnings.append(f"{role}: elected as one persistent session, but the runner starts every "
+                                f"session fresh")
+    if by_hand:
+        warnings.append("no launcher, so the runner leaves them to be started by hand: " + ", ".join(by_hand))
+    return errors, warnings
+
+
+def role_setting(settings, role, key):
+    own = settings["roles"].get(role, {})
+    return own.get(key, settings[key] if key == "minutes" else {})
+
+
+def logs_dir(harness, settings):
+    given = settings["logs"].strip()
+    return (Path(harness) / given).resolve() if given else Path(harness) / "board" / runrecord.SESSIONS_DIR
+
+
+# ---------------------------------------------------------------- the lock
+
+def lock_path(harness):
+    return runrecord.metrics(harness) / "runner.lock"
+
+
+def group_alive(pid):
+    """Does any process of the group that `pid` led still exist?"""
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 1):
+        return False
+    try:
+        os.killpg(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, AttributeError):
+        return False
+    return True
+
+
+def take_lock(harness, left_over=None):
+    """The one lock of the project, or None if a runner holds it.
+
+    A runner that went away without ending its session leaves the file
+    naming that session. If its processes are still there, the file is
+    left as it is and what it says is put in `left_over`: the caller must
+    start nothing."""
+    path = lock_path(harness)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+    handle.seek(0)
+    try:
+        before = json.loads(handle.read() or "{}")
+    except ValueError:
+        before = {}
+    if isinstance(before, dict) and group_alive(before.get("session")):
+        if left_over is not None:
+            left_over.update(before)
+        return handle
+    note_lock(handle, {"pid": os.getpid(), "since": time.time()})
+    return handle
+
+
+def note_lock(handle, entry):
+    handle.seek(0)
+    handle.truncate()
+    handle.write(json.dumps(entry) + "\n")
+    handle.flush()
+
+
+def release(handle, keep=False):
+    if not keep:
+        try:
+            handle.seek(0)
+            handle.truncate()
+        except OSError:
+            pass
+    handle.close()
+
+
+def holder(harness):
+    """What the lock file says about the session that is running."""
+    found = board.read_json(lock_path(harness))
+    return found if isinstance(found, dict) else {}
+
+
+# ---------------------------------------------------------------- what to start
+
+def ordered(due, settings):
+    listed = [role for role in settings["order"] if role in due]
+
+    def rank(role):
+        return (2 if role in LAST else 0 if role in FIRST else 1, FIRST.index(role) if role in FIRST else 0, role)
+
+    return listed + sorted((role for role in due if role not in listed), key=rank)
+
+
+def over(caps, total):
+    """Which cap of the day has been reached, in words, or None."""
+    for key in DAY_KEYS:
+        cap = caps.get(key)
+        if number(cap) and cap > 0 and total[key] >= cap:
+            return f"{total[key]:g} of {cap:g} {key} in the last 24 hours"
+    return None
+
+
+def waiting_launcher(state, name, now):
+    until = state["launchers"].get(name, {}).get("hold_until")
+    return until if number(until) and now < until else None
+
+
+def elected(harness, election, role, state, now, data):
+    """(settings of the model, profile) the role would be started with now."""
+    own = election.get("roles", {}).get(role, {})
+    profiles = own.get("profiles", {}) if isinstance(own.get("profiles", {}), dict) else {}
+    profile = None
+    if role == "lead":
+        work = sorted((bet for bet in data["bets"] if bet["open"]), key=lambda bet: bet["kind"] != "main")
+        if work:
+            card = board.read(Path(harness) / "board" / "bets" / work[0]["id"] / "card.md")
+            named = board.field(card, "Lead profile")
+            profile = named if named in profiles else None
+    entry = models.resolve(election, role, profile)
+    if FALLBACK in profiles:
+        other = models.resolve(election, role, FALLBACK)
+        asked = state["roles"].get(role, {}).get("fallback") is True
+        if asked or (entry.get("command") and waiting_launcher(state, entry["command"], now)
+                     and other.get("command") != entry.get("command")):
+            return other, FALLBACK
+    return entry, profile
+
+
+def plan(harness, settings, election, state, runs, now, machine_alert, data=None):
+    """What the next pass would do: the role to start with its reasons and
+    settings, or None, and for every other due role why it is not started."""
+    data = status.gather(harness, now=now) if data is None else data
+    due = {}
+    for role, reason in status.queue(data):
+        due.setdefault(role, []).append(reason)
+    chosen, passed_over = None, []
+    spent_all = over(settings["day"], runrecord.spent(runs, now))
+    held = runrecord.held(state, now)
+    for role in ordered(due, settings):
+        entry, profile = elected(harness, election, role, state, now, data)
+        launcher = entry.get("command")
+        wait = state["roles"].get(role, {}).get("hold_until")
+        mine = over(role_setting(settings, role, "day"), runrecord.spent(runs, now, role))
+        if not launcher:
+            why = "it has no launcher and is started by hand"
+        elif role in held:
+            why = f"held back: {held[role][0]}"
+            if held[role][1] is not None:
+                why += f" (until {runrecord.stamp(held[role][1])})"
+        elif spent_all:
+            why = f"the project's allowance is used up: {spent_all}"
+        elif mine:
+            why = f"its own allowance is used up: {mine}"
+        elif machine_alert and role != "resource-manager":
+            why = f"the guard reports an alert ({machine_alert}); only the resource manager is started"
+        elif number(wait) and now < wait:
+            why = f"it waits until {runrecord.stamp(wait)} after a run that got nowhere"
+        elif waiting_launcher(state, launcher, now):
+            why = (f"its launcher '{launcher}' waits until "
+                   f"{runrecord.stamp(waiting_launcher(state, launcher, now))} after reaching a usage limit")
+        elif chosen is not None:
+            why = f"{chosen['role']} goes first"
+        else:
+            chosen = {"role": role, "reasons": due[role], "entry": entry, "profile": profile}
+            continue
+        passed_over.append((role, why))
+    return chosen, passed_over
+
+
+# ---------------------------------------------------------------- one session
+
+def digest(path):
+    try:
+        if path.is_symlink():
+            return "link:" + os.readlink(path)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "unreadable"
+
+
+def own_files(harness, names=OWN):
+    """A fingerprint of every file a session must leave alone."""
+    found = {}
+    for name in names:
+        start = Path(harness) / name
+        if start.is_dir() and not start.is_symlink():
+            for folder, dirs, files in os.walk(start):
+                dirs[:] = sorted(entry for entry in dirs if entry != "__pycache__")
+                for entry in files:
+                    if not entry.endswith(".pyc"):
+                        full = Path(folder, entry)
+                        found[full.relative_to(harness).as_posix()] = digest(full)
+        elif start.exists() or start.is_symlink():
+            found[name] = digest(start)
+    return found
+
+
+def changed(before, after):
+    return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
+
+
+def head(git):
+    done = git.raw("rev-parse", "-q", "--verify", "HEAD")
+    return done.stdout.decode("ascii", "replace").strip() if done.returncode == 0 else None
+
+
+def commits_since(git, before):
+    """{role named or "(none)": number of commits} made after `before`."""
+    span = [f"{before}..HEAD"] if before else ["HEAD"]
+    done = git.raw("log", "--format=%B%x1e", *span)
+    names = {}
+    if done.returncode != 0:
+        return names
+    for message in done.stdout.decode("utf-8", "replace").split("\x1e"):
+        if message.strip():
+            name = check_writes.role_named(message) or "(none)"
+            names[name] = names.get(name, 0) + 1
+    return names
+
+
+def fill(argv, values):
+    out = []
+    for item in argv:
+        whole = PLACE.fullmatch(item)
+        if whole and values[whole.group(1)] == "":
+            if out and out[-1].startswith("-"):
+                out.pop()               # the option whose value there is none of
+            continue
+        out.append(PLACE.sub(lambda match: values[match.group(1)], item))
+    return out
+
+
+def prompt_for(harness, top, role, reasons, entry, profile, minutes, by):
+    harness = Path(harness)
+    try:
+        inside = harness.relative_to(top).as_posix()
+    except ValueError:
+        inside = str(harness)
+    lines = [
+        f"You are started as the role \"{role}\" of this project's research harness, and as no other role.",
+        ("A person started you through the runner." if by == "hand" else
+         "The harness's runner started you; no person is reading along.")
+        + " Do not wait for an answer to a question. What the human must decide goes in the inbox as a "
+          "request, as the rules below say.",
+        "",
+        f"You start at the top of the project. The harness directory is `{inside}`."
+        if inside != "." else "You start at the top of the project, which is also the harness directory.",
+        "",
+        "Why you were started:",
+        *[f"- {reason}" for reason in reasons],
+        "",
+        f"Elected for this run: model {entry.get('model') or '(not named)'}"
+        + (f", effort {entry['effort']}" if entry.get("effort") else "")
+        + (f", profile {profile}" if profile else "") + ".",
+        f"You have {minutes:g} minutes. The runner ends the session then, wherever it stands, so commit each "
+        f"finished piece as you go and keep your notes on disk.",
+        "The runner has already made the record that the rules below ask for with `--begin`. Do not make it "
+        "again. The runner also runs the lane check when you finish; run it yourself first all the same, as "
+        "the rules say.",
+        "",
+        "==== roles/COMMON.md: the rules for every role ====",
+        "",
+        board.read(harness / "roles" / "COMMON.md").rstrip(),
+        "",
+        f"==== roles/{role}.md: your role ====",
+        "",
+        board.read(harness / "roles" / f"{role}.md").rstrip(),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def end_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except (OSError, AttributeError):
+        pass
+
+
+def launch(argv, stdin_path, log_path, cwd, env, limit_seconds, began=None):
+    """Run the command to its end, to its time limit, or until this process
+    is told to stop. Returns (exit status or None, "exited" | "timeout" |
+    "stopped" | "not started: why"). `began` is called with the process id
+    of the session, which leads a process group of its own."""
+    with open(log_path, "ab") as log:
+        stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+        try:
+            child = subprocess.Popen(argv, stdin=stdin, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, env=env,
+                                     start_new_session=True)
+        except (OSError, ValueError) as exc:
+            log.write(f"runner: the command could not be started: {exc}\n".encode("utf-8", "replace"))
+            return None, f"not started: {exc}"
+        finally:
+            if stdin_path:
+                stdin.close()
+        if began is not None:
+            began(child.pid)
+        deadline, how = time.monotonic() + limit_seconds, "exited"
+        while True:
+            try:
+                child.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if STOP["asked"] or time.monotonic() >= deadline:
+                how = "stopped" if STOP["asked"] else "timeout"
+                end_group(child.pid, signal.SIGTERM)        # the session and everything it started with it
+                try:
+                    child.wait(timeout=GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+                end_group(child.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                child.wait()
+                break
+        return child.returncode, how
+
+
+def tail(log_path, size=TAIL_BYTES):
+    try:
+        with open(log_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - size))
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def reported_usage(log_path, launcher):
+    """What the tool itself printed about its use: the "usage" object of
+    the last output line that is a JSON object and has one. (usage, tokens)"""
+    if launcher.get("usage") != "last-json":
+        return None, None
+    for line in reversed(tail(log_path, USAGE_BYTES).splitlines()):
+        line = line.strip()
+        if not (line.startswith("{") and line.endswith("}")):
+            continue
+        try:
+            found = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(found, dict) and isinstance(found.get("usage"), dict):
+            usage = {key: value for key, value in found["usage"].items() if number(value)}
+            for key in ("total_cost_usd", "cost_usd"):
+                if number(found.get(key)):
+                    usage[key] = found[key]
+            counted = [usage[key] for key in launcher.get("count", COUNTED) if key in usage]
+            return usage, (int(sum(counted)) if counted else None)
+    return None, None
+
+
+def trim_logs(folder, keep):
+    """Remove the oldest of the runner's own files once there are more than `keep` sessions."""
+    try:
+        names = sorted(entry for entry in os.listdir(folder) if LOG_NAME.fullmatch(entry))
+    except OSError:
+        return
+    sessions = sorted({name.split(".")[0] for name in names})
+    for name in names:
+        if name.split(".")[0] in sessions[:-keep]:
+            try:
+                os.remove(Path(folder) / name)
+            except OSError:
+                pass
+
+
+def session(harness, settings, chosen, by="runner", now=None, lock=None):
+    """Start one role, wait for it, check what it did. Returns the record of the run."""
+    role, entry, profile = chosen["role"], chosen["entry"], chosen["profile"]
+    harness, top, prefix = check_writes.locate(str(harness))
+    git = check_writes.Git(top)
+    launcher_name = entry["command"]
+    launcher = settings["launchers"][launcher_name]
+    minutes = role_setting(settings, role, "minutes")
+    started = time.time() if now is None else now
+    folder = logs_dir(harness, settings)
+    folder.mkdir(parents=True, exist_ok=True)
+    first = base = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(time.time()))}-{role}"
+    count = 1
+    while (folder / f"{base}.log").exists() or (folder / f"{base}.prompt.md").exists():
+        count += 1                      # a second session of the role within the same second
+        base = f"{first}-{count}"
+    log_path, prompt_path = folder / f"{base}.log", folder / f"{base}.prompt.md"
+    prompt = prompt_for(harness, top, role, chosen["reasons"], entry, profile, minutes, by)
+    prompt_path.write_text(prompt, encoding="utf-8")
+    holding = {"pid": os.getpid(), "since": started, "role": role, "log": str(log_path)}
+    if lock is not None:
+        note_lock(lock, holding)
+
+    notes = []
+    head_before, own_before = head(git), own_files(harness)
+    signed_before = digest(harness / SIGNOFFS)
+    record_path, begun = None, None
+    try:                                # the record of how the files stand, made by the runner and not by the role
+        record_path = check_writes.session_record(harness, role)
+        check_writes.check_tree(git, role, harness, prefix, lambda line: None, begin=True)
+        begun = record_path.read_bytes()
+    except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
+        notes.append(f"the files could not be recorded before the session: {exc}")
+
+    values = {"model": str(entry.get("model", "")), "effort": str(entry.get("effort", "")),
+              "profile": profile or "", "role": role, "minutes": f"{minutes:g}", "harness": str(harness),
+              "prompt": prompt, "prompt_file": str(prompt_path)}
+    argv = fill(launcher["argv"], values)
+    on_stdin = not any(PLACE.search(item) and PLACE.search(item).group(1) in ("prompt", "prompt_file")
+                       for item in launcher["argv"])
+    env = dict(os.environ, **launcher.get("env", {}), MATHEMATICIAN_ROLE=role, MATHEMATICIAN_HARNESS=str(harness))
+    clock = time.monotonic()
+    code, how = launch(argv, prompt_path if on_stdin else None, log_path, str(top), env, minutes * 60,
+                       began=None if lock is None else lambda pid: note_lock(lock, dict(holding, session=pid)))
+    ran = (time.monotonic() - clock) / 60
+
+    outside = 0
+    try:
+        if begun is not None and (not record_path.exists() or record_path.read_bytes() != begun):
+            record_path.write_bytes(begun)          # the role made the record again; the runner's own counts
+            notes.append("the session made the record of the start again; the runner's own was used")
+        lines = []
+        check_writes.check_tree(git, role, harness, prefix, lines.append)
+        found = [line for line in lines if line.startswith(("outside the lane", "gone since"))]
+        outside += len(found)
+        notes += found[:10]
+    except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
+        notes.append(f"the files could not be checked after the session: {exc}")
+        outside += 1
+    head_after = head(git)
+    named = commits_since(git, head_before) if head_after != head_before else {}
+    if head_after != head_before and head_before:
+        try:
+            lines = []
+            outside += check_writes.check_history(git, head_before, prefix, lines.append)
+            notes += [line for line in lines if not line.startswith(("commits", "note:"))][:10]
+        except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
+            notes.append(f"the commits could not be checked after the session: {exc}")
+            outside += 1
+    others = sorted(name for name in named if name not in (role, "(none)"))
+    if others:
+        outside += 1
+        notes.append(f"commits made during this session name another role: {', '.join(others)}")
+    touched = changed(own_before, own_files(harness))
+    signoffs = signed_before != digest(harness / SIGNOFFS)
+    if signoffs:
+        notes.append("the record of sign-offs (board/gates.json) changed during this session")
+
+    end_of_output = tail(log_path)
+    usage, tokens = reported_usage(log_path, launcher)
+    if how == "stopped":
+        outcome = "stopped"
+    elif how == "timeout":
+        outcome = "timeout"
+    elif how.startswith("not started"):
+        outcome = "failed"
+        notes.append(how)
+    elif launcher.get("limit") and re.search(launcher["limit"], end_of_output):
+        outcome = "limit"
+    elif launcher.get("refused") and re.search(launcher["refused"], end_of_output):
+        outcome = "refused"
+    else:
+        outcome = "ok" if code == 0 else "failed"
+    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)), "start": started,
+              "end": started + ran * 60, "minutes": round(ran, 2), "role": role, "by": by,
+              "reasons": [board.one_line(reason)[:200] for reason in chosen["reasons"]][:5],
+              "model": entry.get("model", ""), "effort": entry.get("effort", ""), "profile": profile or "",
+              "launcher": launcher_name, "outcome": outcome, "exit": code, "head_before": head_before,
+              "head_after": head_after, "commits": sum(named.values()), "commit_roles": named,
+              "outside": outside, "own_files_changed": touched, "signoffs_changed": signoffs,
+              "notes": [board.one_line(note)[:300] for note in notes], "usage": usage, "tokens": tokens,
+              "log": str(log_path)}
+    runrecord.append(harness, record)
+    trim_logs(folder, settings["keep_logs"])
+    return record
+
+
+# ---------------------------------------------------------------- after a session
+
+def say(harness, title, message, key, priority=3):
+    """Tell the human once. Never raises: the record of the run must stand."""
+    try:
+        contact = notify.load(harness)
+        notify.send(harness, f"{contact['label']}: {title}", message, priority=priority, kind="alert", keys=[key])
+    except (notify.NotifyError, SystemExit, OSError) as exc:
+        print(f"run: could not tell the human: {exc}", file=sys.stderr)
+
+
+def after(harness, settings, election, record, now, has_fallback):
+    """Work out what a finished run means for the next ones, and keep it."""
+    role, launcher = record["role"], record["launcher"]
+    data = status.gather(harness, now=now)
+    still_due = any(name == role for name, _ in status.queue(data))
+    moved = record["head_after"] != record["head_before"]
+    progress = moved or (record["outcome"] == "ok" and not still_due)
+    told = []
+
+    def update(state):
+        mine = state["roles"].setdefault(role, {})
+        waits = state["launchers"].setdefault(launcher, {})
+        mine.pop("fallback", None)
+        if record["own_files_changed"]:
+            state["halted"] = {"ts": now, "why": f"the session of {role} that began {record['ts']} changed the "
+                                                 f"harness's own files: " + ", ".join(record["own_files_changed"][:8])}
+        if record["outcome"] == "limit":
+            count = int(waits.get("limits", 0)) + 1 if number(waits.get("limits")) else 1
+            wait = settings["limit_wait_minutes"] * 60 * 2 ** min(count - 1, LIMIT_DOUBLINGS)
+            waits.update(limits=count, hold_until=now + wait)
+            told.append(("limit", runrecord.stamp(now + wait)))
+            return
+        if record["outcome"] not in ("stopped",):
+            waits.pop("limits", None)
+            waits.pop("hold_until", None)
+        if record["outcome"] == "stopped":
+            return
+        if record["outcome"] == "refused" and has_fallback and record["profile"] != FALLBACK:
+            mine["fallback"] = True     # the next run of this role uses the other model
+            return
+        if progress:
+            for key in ("strikes", "hold_until", "held"):
+                mine.pop(key, None)
+            return
+        strikes = (int(mine["strikes"]) if number(mine.get("strikes")) else 0) + 1
+        mine["strikes"] = strikes
+        if strikes >= settings["strikes"]:
+            mine["held"] = (f"{strikes} runs in a row left it still due and made no commit "
+                            f"(the last ended: {record['outcome']})")
+            mine["hold_until"] = now + HELD_HOURS * 3600
+            mine["strikes"] = settings["strikes"] - 1      # one more such run holds it again
+        else:
+            mine["hold_until"] = now + settings["retry_minutes"] * 60 * 2 ** (strikes - 1)
+
+    state = runrecord.change_state(harness, update)
+    if record["outside"]:
+        say(harness, "a session went outside its lane",
+            f"The session of {role} that began {record['ts']} left {record['outside']} "
+            f"thing{'s' if record['outside'] != 1 else ''} for you to look at. The status page lists them.",
+            f"runner:lane:{role}:{record['ts']}")
+    if record["signoffs_changed"]:
+        say(harness, "a sign-off changed during a session",
+            f"The record of sign-offs changed while {role} was running. If that was not you, look at the bets "
+            f"on the status page.", f"runner:signoff:{record['ts']}", priority=4)
+    for what, until in told:
+        if what == "limit":
+            say(harness, "a usage limit was reached",
+                f"The launcher '{launcher}' reported a usage limit. Its roles wait until {until}.",
+                f"runner:limit:{launcher}", priority=2)
+    return state
+
+
+# ---------------------------------------------------------------- one pass
+
+def housekeeping(harness, settings, out, now=None):
+    """The guard, the sweep and the status page. Returns the guard's alerts
+    that mean no further session should be started, as text, or None."""
+    harness = Path(harness)
+    metrics = runrecord.metrics(harness)
+    alert = None
+    try:
+        config = harness / "board" / "guard.json"
+        findings = guard.run_checks(guard.load_config(config if config.exists() else None))
+        try:
+            guard.write_log(metrics / "guard.jsonl", findings)
+        except OSError as exc:
+            findings.append(guard.finding("alert", "log", f"the guard cannot write its own record ({exc})",
+                                          id=str(metrics / "guard.jsonl")))
+        guard.tell_human(harness, findings)
+        bad = sorted({entry["check"] for entry in findings
+                      if entry["level"] == "alert" and entry["check"] in MACHINE})
+        alert = ", ".join(bad) or None
+    except (SystemExit, ValueError, OSError) as exc:
+        out(f"run: the guard could not be run: {exc}")
+    try:
+        notify.sweep(harness, now=now)
+    except (notify.NotifyError, SystemExit, OSError) as exc:
+        out(f"run: the sweep could not be run: {exc}")
+    try:
+        blocks = status.build(status.gather(harness, now=now))
+        (harness / "board" / "STATUS.md").write_text(status.to_markdown(blocks), encoding="utf-8")
+        if settings and settings.get("status_html"):
+            Path(settings["status_html"]).expanduser().write_text(status.to_html(blocks), encoding="utf-8")
+    except (SystemExit, ValueError, OSError) as exc:
+        out(f"run: the status page could not be written: {exc}")
+    return alert
+
+
+def ready(harness, out, keep=True):
+    """(settings, election, roles) if the runner can work with them, else None."""
+    lines = []
+    settings = election = roles = None
+    try:
+        settings = load(harness)
+        election, roles = models.load(harness)
+        errors, _ = models.problems(election, roles)
+        lines = [f"board/models.json: {line}" for line in errors]
+        if not errors:
+            lines = [f"board/runner.json: {line}" for line in problems(settings, election, roles)[0]]
+        check_writes.locate(str(harness))
+    except (RunnerError, SystemExit, check_writes.CannotCheck) as exc:
+        lines.append(str(exc))
+    for line in lines:
+        out(f"run: NOT READY: {line}")
+    if keep and (lines or runrecord.read_state(harness)["not_ready"]):
+        try:
+            runrecord.change_state(harness, lambda state: state.update(not_ready=lines))
+        except OSError:
+            pass
+    return None if lines else (settings, election, roles)
+
+
+def checked_against_checkout(harness):
+    """When this script runs from a checkout and drives an install somewhere
+    else: how that install differs from the checkout. Otherwise nothing."""
+    if (HERE.parent / "SOURCE.json").exists() or Path(harness).resolve() == HERE.parent:
+        return []
+    try:
+        return install.verify(harness)
+    except SystemExit:
+        return []
+
+
+def installed(harness, out):
+    """Is this a harness installed in a project? A checkout of the harness
+    is not: its board is the templates, and nothing may be written there."""
+    if (Path(harness) / "SOURCE.json").is_file():
+        return True
+    out(f"run: NOT READY: {harness} is not a harness installed in a project; say which one with --harness")
+    return False
+
+
+def once(harness, now=None, out=print):
+    harness = Path(harness).resolve()
+    if not installed(harness, out):
+        return 1
+    try:
+        early = load(harness)
+    except RunnerError:
+        early = None
+    machine_alert = housekeeping(harness, early, out, now)
+    if early is not None and early["enabled"] is False:
+        # switched off: the settings may be half written, and that is nobody's trouble yet
+        if runrecord.read_state(harness)["not_ready"]:
+            runrecord.change_state(harness, lambda state: state.update(not_ready=[]))
+        out("run: the runner is not enabled in board/runner.json, so no role was started")
+        return 0
+    found = ready(harness, out)
+    if found is None:
+        return 1
+    settings, election, roles = found
+    left_over = {}
+    lock = take_lock(harness, left_over)
+    if lock is None:
+        running = holder(harness)
+        out(f"run: a session is already running ({running.get('role', '?')}); nothing was started")
+        return 0
+    try:
+        when = time.time() if now is None else now
+        if left_over:
+            why = (f"a session of {left_over.get('role', '?')} is still running although the runner that started "
+                   f"it has gone (process group {left_over['session']}). When it has ended, or after you have "
+                   f"ended it with \"run.py stop --now\"")
+            runrecord.change_state(harness, lambda state: state.update(halted={"ts": when, "why": why}))
+            out(f"run: the runner has stopped: {why}, start it again with: run.py resume")
+            return 0
+        differs = checked_against_checkout(harness)
+        if differs:
+            why = ("the installed roles and tools differ from the checkout the runner is run from ("
+                   + ", ".join(differs[:8]) + "). Update the install from that checkout, or put back what changed")
+            runrecord.change_state(harness, lambda state: state["halted"] is None and state.update(
+                halted={"ts": when, "why": why}))
+        state = runrecord.read_state(harness)
+        if state["halted"]:
+            out(f"run: the runner has stopped: {state['halted']['why']}. Start it again with: run.py resume")
+            return 0
+        chosen, passed_over = plan(harness, settings, election, state, runrecord.records(harness), when,
+                                   machine_alert)
+        for role, why in passed_over:
+            if not why.startswith("it has no launcher"):        # those are the human's to start, every time
+                out(f"run: {role} is due and was not started: {why}")
+        if chosen is None:
+            out("run: nothing to start")
+            return 0
+        out(f"run: starting {chosen['role']} ({chosen['entry'].get('model', '?')}): "
+            + "; ".join(chosen["reasons"])[:300])
+        own = election.get("roles", {}).get(chosen["role"], {})
+        has_fallback = FALLBACK in (own.get("profiles") or {})
+        if chosen["profile"] == FALLBACK:           # the one run that was asked to use the other model
+            runrecord.change_state(harness, lambda state: state["roles"].get(chosen["role"], {}).pop(
+                "fallback", None))
+        record = session(harness, settings, chosen, now=now, lock=lock)
+        ended = when if now is not None else time.time()
+        after(harness, settings, election, record, ended, has_fallback)
+        out(f"run: {record['role']} ended: {record['outcome']} after {record['minutes']:g} minutes, "
+            f"{record['commits']} commit{'s' if record['commits'] != 1 else ''}"
+            + (f", {record['outside']} outside its lane" if record["outside"] else ""))
+    finally:
+        release(lock, keep=bool(left_over))
+    housekeeping(harness, settings, out, now)
+    return 0
+
+
+def start(harness, role, profile=None, out=print):
+    """Run one role now, by hand, whether or not it is due."""
+    harness = Path(harness).resolve()
+    found = ready(harness, out, keep=False) if installed(harness, out) else None
+    if found is None:
+        return 1
+    settings, election, roles = found
+    if role not in roles:
+        raise SystemExit(f"'{role}' is not a role; the roles are: {', '.join(roles)}")
+    try:
+        entry = models.resolve(election, role, profile)
+    except KeyError as exc:
+        raise SystemExit(exc.args[0])
+    if not entry.get("command"):
+        raise SystemExit(f"{role} has no launcher: board/models.json gives it no \"command\"")
+    left_over = {}
+    lock = take_lock(harness, left_over)
+    if lock is None or left_over:
+        out(f"run: a session is already running ({holder(harness).get('role', '?')}); nothing was started")
+        if lock is not None:
+            release(lock, keep=True)
+        return 1
+    try:
+        data = status.gather(harness)
+        reasons = ["a person asked for this run"] + [why for name, why in status.queue(data) if name == role]
+        record = session(harness, settings, {"role": role, "reasons": reasons, "entry": entry, "profile": profile},
+                         by="hand", lock=lock)
+        out(f"run: {role} ended: {record['outcome']} after {record['minutes']:g} minutes, "
+            f"{record['commits']} commit{'s' if record['commits'] != 1 else ''}"
+            + (f", {record['outside']} outside its lane" if record["outside"] else "")
+            + f". Its output: {record['log']}")
+        for note in record["notes"]:
+            out(f"  {note}")
+    finally:
+        release(lock)
+    housekeeping(harness, settings, out)
+    return 0 if record["outcome"] == "ok" and not record["outside"] else 1
+
+
+def check(harness, out=print):
+    harness = Path(harness).resolve()
+    found = ready(harness, out, keep=False) if installed(harness, out) else None
+    if found is None:
+        return 1
+    settings, election, roles = found
+    for line in problems(settings, election, roles)[1]:
+        out(f"warning: {line}")
+    now = time.time()
+    state = runrecord.read_state(harness)
+    runs = runrecord.records(harness)
+    total = runrecord.spent(runs, now)
+    out(f"the runner is {'enabled' if settings['enabled'] else 'NOT enabled'}; in the last 24 hours it started "
+        f"{total['sessions']} session{'s' if total['sessions'] != 1 else ''} that ran {total['minutes']:.0f} minutes")
+    if state["halted"]:
+        out(f"it has stopped: {state['halted']['why']}. Start it again with: run.py resume")
+    chosen, passed_over = plan(harness, settings, election, state, runs, now, None)
+    if chosen:
+        out(f"next: {chosen['role']} on {chosen['entry'].get('model', '?')}"
+            + (f" (profile {chosen['profile']})" if chosen["profile"] else "")
+            + f" through '{chosen['entry']['command']}', for at most "
+            f"{role_setting(settings, chosen['role'], 'minutes'):g} minutes: " + "; ".join(chosen["reasons"])[:300])
+    else:
+        out("next: nothing to start")
+    for role, why in passed_over:
+        out(f"not started: {role}: {why}")
+    return 0
+
+
+def stop(harness, role=None, now_too=False, out=print):
+    harness = Path(harness).resolve()
+    when = time.time()
+    if role is None:
+        runrecord.change_state(harness, lambda state: state.update(
+            halted={"ts": when, "why": "stopped by hand"}))
+        out("the runner will start nothing until: run.py resume")
+    else:
+        runrecord.change_state(harness, lambda state: state["roles"].setdefault(role, {}).update(
+            held="held back by hand", hold_until=None))
+        out(f"{role} will not be started until: run.py resume {role}")
+    if now_too:
+        running, left_over = holder(harness), {}
+        lock = take_lock(harness, left_over)
+        if lock is not None and left_over and role in (None, left_over.get("role")):
+            # the runner that started it has gone; end the group of processes it recorded as its session
+            end_group(left_over["session"], signal.SIGTERM)
+            deadline = time.monotonic() + GRACE_SECONDS
+            while group_alive(left_over["session"]) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            end_group(left_over["session"], getattr(signal, "SIGKILL", signal.SIGTERM))
+            release(lock)
+            out(f"ended the session of {left_over.get('role', '?')} that a runner had left running")
+        elif lock is not None:
+            release(lock, keep=bool(left_over))
+            out("no session is running" if not left_over else
+                f"the session that is running belongs to {left_over.get('role', '?')}; it was left alone")
+        elif isinstance(running.get("pid"), int) and (role is None or running.get("role") == role):
+            try:
+                os.kill(running["pid"], signal.SIGTERM)
+                out(f"asked the session of {running.get('role', '?')} to end")
+            except OSError as exc:
+                out(f"the running session could not be reached: {exc}")
+        else:
+            out(f"the session that is running belongs to {running.get('role', '?')}; it was left alone")
+    return 0
+
+
+def resume(harness, role=None, out=print):
+    harness = Path(harness).resolve()
+
+    def clear(state):
+        if role is None:
+            state["halted"] = None
+        for name, entry in state["roles"].items():
+            if role in (None, name):
+                for key in ("held", "hold_until", "strikes", "fallback"):
+                    entry.pop(key, None)
+        if role is None:
+            state["launchers"] = {}
+
+    runrecord.change_state(harness, clear)
+    out("the runner may start roles again" if role is None else f"{role} may be started again")
+    return 0
+
+
+def told_to_stop(signum, frame):
+    STOP["asked"] = True
+
+
+def main(argv=None):
+    textio.safe_output()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for name in ("once", "loop", "check", "start", "stop", "resume"):
+        part = sub.add_parser(name)
+        part.add_argument("--harness", help="where the harness is installed; default: this script's parent")
+        if name == "loop":
+            part.add_argument("--every", type=float, default=300, metavar="SECONDS")
+        if name == "start":
+            part.add_argument("role")
+            part.add_argument("--profile")
+        if name in ("stop", "resume"):
+            part.add_argument("role", nargs="?")
+        if name == "stop":
+            part.add_argument("--now", action="store_true", help="also end the session that is running")
+    args = parser.parse_args(argv)
+    harness = harness_dir(args.harness)
+    if args.action in ("once", "loop", "start"):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, told_to_stop)
+    if args.action == "once":
+        return once(harness)
+    if args.action == "loop":
+        if not args.every > 0:
+            parser.error("--every must be above 0")
+        while not STOP["asked"]:
+            once(harness)
+            wake = time.monotonic() + args.every
+            while not STOP["asked"] and time.monotonic() < wake:
+                time.sleep(min(1, args.every))
+        return 0
+    if args.action == "check":
+        return check(harness)
+    if args.action == "start":
+        return start(harness, args.role, args.profile)
+    if args.role is not None and installed(harness, lambda line: None):
+        roles = models.load(harness)[1]
+        if args.role not in roles:
+            raise SystemExit(f"'{args.role}' is not a role; the roles are: {', '.join(roles)}")
+    if not installed(harness, print):
+        return 1
+    if args.action == "stop":
+        return stop(harness, args.role, args.now)
+    return resume(harness, args.role)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

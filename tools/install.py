@@ -60,6 +60,8 @@ sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import bets  # noqa: E402
+import check_writes  # noqa: E402
+import runrecord  # noqa: E402
 import models  # noqa: E402
 import notify  # noqa: E402
 
@@ -267,6 +269,10 @@ def install(dest, replace_changed=False):
         fresh.rename(dest / name)
     created = kept = 0
     for template in sorted((SOURCE / "board").rglob("*")):
+        inside = template.relative_to(SOURCE / "board").as_posix()
+        if inside != "STATUS.md" and (check_writes.machine_local(f"board/{inside}")
+                                      or (inside + "/").startswith(runrecord.SESSIONS_DIR + "/")):
+            continue                    # a tool's record of this machine, left in the checkout: not a template
         target = dest / "board" / template.relative_to(SOURCE / "board")
         if template.is_dir():
             target.mkdir(parents=True, exist_ok=True)
@@ -392,12 +398,11 @@ def main(argv=None):
     print("\nStill to do by hand:")
     print(f"- {harness / 'board' / 'guard.json'} watches only this project's disk and repository. Add your "
           f"scratch volume and the directories that hold jobs.")
-    print("- Schedule the guard and the sweep, for example every five minutes from cron:")
+    print("- Schedule the runner's pass, for example every five minutes from cron. Each pass runs the guard "
+          "and the sweep and rewrites the status page. It starts roles only once board/runner.json says "
+          "\"enabled\": true and names a launcher for them; see run.py --help.")
     quote, python, tools = shlex.quote, sys.executable or "python3", harness / "tools"
-    print(f"    {quote(python)} {quote(str(tools / 'guard.py'))} --config "
-          f"{quote(str(harness / 'board' / 'guard.json'))} --quiet --notify "
-          f"--log {quote(str(harness / 'board' / 'metrics' / 'guard.jsonl'))}")
-    print(f"    {quote(python)} {quote(str(tools / 'notify.py'))} sweep")
+    print(f"    {quote(python)} {quote(str(tools / 'run.py'))} once")
     if not not_ready:
         print("\nready. Send a test message with 'notify.py test' and confirm that it arrives.")
     return not_ready

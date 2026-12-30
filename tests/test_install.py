@@ -392,6 +392,29 @@ class InstallTest(unittest.TestCase):
                               text=True)
         self.assertEqual((done.returncode, done.stdout), (0, "no bets yet\n"), done.stderr)
 
+    def test_a_tool_s_record_of_this_machine_left_in_the_checkout_is_not_installed_as_a_template(self):
+        strays = ["metrics/guard.jsonl", "metrics/runner-state.json", "metrics/runs.jsonl",
+                  "metrics/notify-state.json", "metrics/sessions/20300101T000000Z-lead.log"]
+        made = []
+        try:
+            for name in strays:
+                path = install.SOURCE / "board" / name
+                if not path.exists():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("{}\n")
+                    made.append(path)
+            install.install(self.dest)
+        finally:
+            for path in made:
+                path.unlink()
+            sessions = install.SOURCE / "board" / "metrics" / "sessions"
+            if sessions.is_dir() and not any(sessions.iterdir()):
+                sessions.rmdir()
+        for name in strays:
+            self.assertFalse((self.dest / "board" / name).exists(), name)
+        self.assertTrue((self.dest / "board" / "metrics" / "README.md").is_file())
+        self.assertTrue((self.dest / "board" / "runner.json").is_file())
+
     def test_a_bet_copied_from_the_template_has_every_file_the_gates_read(self):
         install.install(self.dest)
         shutil.copytree(self.dest / "board" / "bets" / "TEMPLATE", self.dest / "board" / "bets" / "b1")
@@ -405,14 +428,19 @@ class InstallTest(unittest.TestCase):
                          "--notify", "file", "--notify-to", str(Path(self.tmp.name) / "sink.txt"))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("ready.", done.stdout)
-        lines = [line.strip() for line in done.stdout.splitlines() if "guard.py" in line or "notify.py' sweep" in line]
-        self.assertEqual(len(lines), 2, done.stdout)
-        for line in lines:                                 # absolute paths, quoted, so they run from anywhere
-            ran = subprocess.run(line, shell=True, capture_output=True, text=True, cwd="/", timeout=120)
-            self.assertIn(ran.returncode, (0, 1, 2), ran.stderr)
-            self.assertNotIn("No such file", ran.stderr)
-            self.assertNotIn("Traceback", ran.stderr)
+        lines = [line.strip() for line in done.stdout.splitlines() if "run.py' once" in line]
+        self.assertEqual(len(lines), 1, done.stdout)
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        page = self.dest / "board" / "STATUS.md"
+        before = page.read_text(encoding="utf-8")
+        # an absolute path, quoted, so the line runs from anywhere; one pass does the guard, the sweep and the page
+        ran = subprocess.run(lines[0], shell=True, capture_output=True, text=True, cwd="/", timeout=120)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertNotIn("Traceback", ran.stderr)
+        self.assertIn("the runner is not enabled in board/runner.json, so no role was started", ran.stdout)
         self.assertTrue((self.dest / "board" / "metrics" / "guard.jsonl").is_file())
+        self.assertNotEqual(page.read_text(encoding="utf-8"), before)
+        self.assertFalse((self.dest / "board" / "metrics" / "runs.jsonl").exists())
 
     def test_the_guard_settings_that_are_installed_can_be_used_as_they_are(self):
         install.install(self.dest)
