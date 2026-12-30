@@ -1,9 +1,9 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -18,7 +18,7 @@ def tree(top):
     for path in sorted(Path(top).rglob("*")):
         name = path.relative_to(top).as_posix()
         found[name] = ("link", os.readlink(path)) if path.is_symlink() else \
-            ("dir", None) if path.is_dir() else ("file", path.read_bytes())
+            ("dir", None) if path.is_dir() else ("file", path.read_bytes(), os.stat(path).st_mtime_ns)
     return found
 
 
@@ -37,7 +37,6 @@ class InstallTest(unittest.TestCase):
     def refused(self, dest, cwd=None):
         """Run the install, expect a refusal, and check nothing was changed."""
         before = tree(self.project)
-        time.sleep(1.1)                 # so that a record rewritten with a new time would show as a change
         done = self.tool(str(dest), cwd=cwd)
         self.assertNotEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("Traceback", done.stderr)
@@ -90,6 +89,62 @@ class InstallTest(unittest.TestCase):
                 (mine / "build.sh").unlink()
                 mine.rmdir()
 
+    def test_positive_control_a_file_named_like_the_record_is_not_taken_for_an_install(self):
+        for junk in ('{"data": "x"}', "[]", "null", "{}", '{"commit": 5, "installed": "x"}', "not json"):
+            with self.subTest(junk=junk):
+                (self.project / "SOURCE.json").write_text(junk)
+                (self.project / "tools").mkdir()
+                (self.project / "tools" / "build.sh").write_text("the project's own script\n")
+                self.assertIn("not the record of an install", self.refused(self.project))
+                (self.project / "tools" / "build.sh").unlink()
+                (self.project / "tools").rmdir()
+                self.assertIn("not the record of an install", self.refused(self.project))     # nor overwritten
+                (self.project / "SOURCE.json").unlink()
+
+    def test_positive_control_names_used_while_copying_are_not_cleared(self):
+        for name in ("tools.new", "roles.new"):
+            with self.subTest(name=name, kind="directory"):
+                (self.dest / name).mkdir(parents=True)
+                (self.dest / name / "NOTES.txt").write_text("someone's notes\n")
+                self.assertIn("uses that name while it copies", self.refused(self.dest))
+                (self.dest / name / "NOTES.txt").unlink()
+                (self.dest / name).rmdir()
+            with self.subTest(name=name, kind="file"):
+                (self.dest / name).write_text("a file\n")
+                self.assertIn("uses that name while it copies", self.refused(self.dest))
+                (self.dest / name).unlink()
+        install.install(self.dest)
+        (self.dest / "tools.new").mkdir()                 # an install that finished leaves no such directory
+        (self.dest / "tools.new" / "NOTES.txt").write_text("someone's notes\n")
+        self.assertIn("uses that name while it copies", self.refused(self.dest))
+
+    def test_positive_control_the_script_refuses_to_run_from_an_installed_copy(self):
+        install.install(self.dest)
+        (self.dest / "board" / "GOAL.md").write_text("this project's goal\n")
+        other = self.project / "other" / "harness"
+        copy = [sys.executable, str(self.dest / "tools" / "install.py")]
+        done = subprocess.run(copy + [str(other)], capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("is a copy installed in a project", done.stderr)
+        self.assertFalse(other.exists())
+        (self.dest / "tools" / "guard.py").write_text("changed\n")
+        done = subprocess.run(copy + ["--verify", str(self.dest)], capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("0 differences", done.stdout)
+
+    def test_an_install_from_a_read_only_checkout_can_still_be_updated(self):
+        install.install(self.dest)
+        for path in [self.dest / "tools", self.dest / "roles", *self.dest.glob("tools/*"), *self.dest.glob("roles/*")]:
+            self.assertTrue(os.stat(path).st_mode & 0o200, path)
+        source = ROOT / "tools" / "textio.py"
+        mode = os.stat(source).st_mode
+        os.chmod(source, 0o444)
+        try:
+            install.install(self.dest)
+            self.assertTrue(os.stat(self.dest / "tools" / "textio.py").st_mode & 0o200)
+        finally:
+            os.chmod(source, mode)
+
     def test_positive_control_links_and_files_in_the_way_are_refused(self):
         elsewhere = Path(self.tmp.name) / "elsewhere"
         elsewhere.mkdir()
@@ -119,7 +174,8 @@ class InstallTest(unittest.TestCase):
         goal.mkdir()
         self.refused(self.dest)
         goal.rmdir()
-        self.assertEqual(tree(elsewhere), {"keep.txt": ("file", b"not the harness's to touch\n")})
+        self.assertEqual(tree(elsewhere)["keep.txt"][:2], ("file", b"not the harness's to touch\n"))
+        self.assertEqual(list(tree(elsewhere)), ["keep.txt"])
         self.assertEqual(self.tool(str(self.dest)).returncode, 1)          # restores the file; no model is elected yet
         self.assertTrue(goal.is_file())
 
@@ -166,6 +222,38 @@ class InstallTest(unittest.TestCase):
                      "missing: roles/briefer.md", "changed: roles/permissions.json", "verify: 5 differences"):
             self.assertIn(line, done.stdout)
         self.assertNotEqual(tree(self.dest), before)
+        install.install(self.dest)
+
+        def differences():
+            done = self.tool("--verify", str(self.dest))
+            self.assertEqual(done.returncode != 0, "verify: 0 differences" not in done.stdout, done.stdout)
+            return done.stdout
+        self.assertIn("verify: 0 differences", differences())
+        guard = self.dest / "tools" / "guard.py"
+        os.chmod(guard, os.stat(guard).st_mode ^ 0o100)
+        self.assertIn("changed: tools/guard.py (whether it may be run as a program)", differences())
+        os.chmod(guard, os.stat(guard).st_mode ^ 0o100)
+        (self.dest / "tools" / "extra").mkdir()
+        self.assertIn("added: tools/extra/", differences())
+        os.mkfifo(self.dest / "tools" / "extra" / "pipe")
+        self.assertIn("added: tools/extra/pipe", differences())
+        (self.dest / "tools" / "extra" / "pipe").unlink()
+        (self.dest / "tools" / "extra" / "hidden.py").write_text("x = 1\n")
+        if os.geteuid() != 0:
+            os.chmod(self.dest / "tools" / "extra", 0)
+            try:
+                self.assertIn("cannot be read: tools/extra", differences())
+            finally:
+                os.chmod(self.dest / "tools" / "extra", 0o700)
+        shutil.rmtree(self.dest / "tools" / "extra")
+        (self.dest / "tools" / "__pycache__").mkdir()
+        (self.dest / "tools" / "__pycache__" / "guard.cpython-314.pyc").write_bytes(b"compiled")
+        self.assertIn("added: tools/__pycache__/guard.cpython-314.pyc", differences())
+        shutil.rmtree(self.dest / "tools" / "__pycache__")
+        self.assertIn("verify: 0 differences", differences())
+        for junk in ("[]", "null", "{}", "not json"):
+            (self.dest / "SOURCE.json").write_text(junk)
+            self.assertIn("not the record of an install: SOURCE.json", differences())
         self.assertEqual(self.tool("--verify", str(self.dest), "--default-model", "X").returncode, 2)
         self.assertEqual(self.tool("--verify", str(Path(self.tmp.name) / "nothing-here")).returncode, 1)
 

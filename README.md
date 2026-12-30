@@ -218,19 +218,24 @@ role's judgment. The harness keeps the two apart.
 **Worked out by a script**
 
 - *Whether a bet is open for work* (`bets.py check`). It is open only if
-  the card says `active`; a main bet carries your sign-off, and the card
-  has not changed since then apart from its status line and history; a
-  small bet asks for no more sessions than small bets are allowed; the
-  session budget is not spent and the end date has not passed; the newest
-  drift check did not say STOP and fewer than two of the last five said
-  DRIFT; and fewer than two sessions have gone without a drift check. The
-  limits are in `board/gates.json`.
+  the card's status line reads exactly `active`; a main bet carries your
+  sign-off, and the card has not changed since then apart from that
+  status line and the history at its end; a small bet asks for no more
+  sessions than small bets are allowed; the session budget is not spent
+  and the end date has not passed; no drift check since the last
+  direction review said STOP, and fewer than two of the last five said
+  DRIFT; fewer than two sessions have been logged since the last drift
+  check; and the card, the log and the record of checks can be read as
+  plain text. The limits are in `board/gates.json`.
 - *Which roles are due* (`status.py queue`), from the bets, the notes in
   the inbox, each role's timetable and the commits that name it.
-- *Whether a role wrote outside its files* (`check_writes.py`). Every
-  role's commit message ends with a line `Role: <name>`. The check holds
-  each commit against that role's row in `roles/permissions.json`, and
-  lists commits that touch the harness and name no role. Logs, the ledger
+- *Whether a role wrote outside its files* (`check_writes.py`). It reads
+  every file of the installed harness from disk and compares it, byte for
+  byte, with the last commit, without asking git which files changed.
+  Every role's commit message ends with a line `Role: <name>`, and the
+  check holds each commit, merges included, against that role's row in
+  `roles/permissions.json`. It lists commits that touch the harness and
+  name no role. Logs, the ledger
   and the retired ideas may only grow. No role may change the prompts, the
   tools, the settings you chose, or a request to you that is still open.
 - *The state of the machine* (`guard.py`): disk space and file slots,
@@ -263,10 +268,11 @@ of this. The main ones:
   are how you would find out. A role with a shell can also change the
   scripts that check it. `install.py --verify`, run from this checkout,
   shows whether it did.
-- **The lane check reads git as it finds it.** It covers the files on
-  disk, including ignored ones inside the harness, and the commits since a
-  point you name. It does not see a stash, another branch, or what a
-  repository-level git setting hides.
+- **The lane check covers the harness on disk and the commits since a
+  point you name.** It does not see a stash or another branch. For project
+  files outside the harness it relies on `git status`, which does not show
+  ignored files. A checkout that converts line endings shows every file as
+  changed.
 - **Sessions are counted from the log.** A session that writes no log
   entry is not counted against the budget. The drift check is asked to
   notice; no script does.

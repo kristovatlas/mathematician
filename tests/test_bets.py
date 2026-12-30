@@ -132,6 +132,34 @@ class SignOffTest(Base):
         with self.assertRaises(SystemExit):
             bets.sign(self.harness, "b1", "  ")
 
+    def test_positive_control_only_the_one_status_line_is_outside_the_sign_off(self):
+        for change in (lambda t: t.replace("Every widget is round.", "Every widget is round.\n"
+                                           "Status: amended - only SOME widgets are round, budget 50 sessions."),
+                       lambda t: t.replace("## Budget", "## History\n\nthe budget is 50 sessions now\n\n## Budget"),
+                       lambda t: t.replace("# Bet b1", "Status: active\n# Bet b1")):
+            self.bet()
+            bets.sign(self.harness, "b1", "A Human")
+            self.card().write_text(change(self.card().read_text()))
+            self.assertIn("changed after the human signed it off", self.reasons(), self.card().read_text())
+
+    def test_positive_control_a_heading_after_the_history_brings_it_under_the_sign_off(self):
+        self.bet()
+        bets.sign(self.harness, "b1", "A Human")
+        with open(self.card(), "a") as handle:
+            handle.write("2030-06-02 reviewed.\n")
+        self.assertTrue(self.state()["open"], self.reasons())
+        with open(self.card(), "a") as handle:
+            handle.write("\n## Budget\n")
+        self.assertIn("changed after the human signed it off", self.reasons())
+
+    def test_signing_shows_what_was_signed(self):
+        self.bet(sessions="3", until="2030-12-31")
+        done = self.tool("sign", "b1", "--by", "A Human")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("round widgets", done.stdout)
+        self.assertIn("kind: main; budget: 3 sessions; end date: 2030-12-31", done.stdout)
+        self.assertIn(bets.digest(self.card().read_text()), done.stdout)
+
     def test_line_endings_do_not_end_a_sign_off(self):
         self.bet()
         bets.sign(self.harness, "b1", "A Human")
@@ -143,7 +171,9 @@ class CardRulesTest(Base):
     def test_status_must_be_exactly_active(self):
         for status, opened in (("active", True), ("Active", True), ("proposed", False), ("paused", False),
                                ("won", False), ("closed", False), ("", False),
-                               ("active, but see the note", False), ("proposed | active | paused", False)):
+                               ("active, but see the note", False), ("proposed | active | paused", False),
+                               ("active > paused by review 2030-07-01", False), ("active*", False),
+                               ("**active**", False), ("active | active", False), ("actively worked", False)):
             with self.subTest(status=status):
                 self.bet(status=status, kind="small")
                 self.assertEqual(self.state()["open"], opened, self.reasons())
@@ -185,11 +215,64 @@ class CardRulesTest(Base):
         self.bet(kind="small", until="2030-06-15")
         self.assertTrue(self.state()["open"], self.reasons())             # the last day still counts
         self.bet(kind="small", until="2030-06-14")
-        self.assertIn("the end date 2030-06-14 has passed", self.reasons())
+        self.assertIn("the end date 2030-06-14 has passed (dates are counted in UTC)", self.reasons())
         self.bet(kind="small", until="next month")
         self.assertIn("is not a date written as YYYY-MM-DD", self.reasons())
         self.bet(kind="small", until="> optional end date as YYYY-MM-DD")
         self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_positive_control_files_that_cannot_be_read_close_the_bet(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read everything")
+        for name in ("log.md", "checks.md", "card.md"):
+            with self.subTest(name=name):
+                folder = self.bet(kind="small", sessions="5", logged=1)
+                (folder / "checks.md").write_text("")
+                self.assertTrue(self.state()["open"], self.reasons())
+                (folder / name).chmod(0)
+                try:
+                    current = self.state()
+                finally:
+                    (folder / name).chmod(0o644)
+                self.assertFalse(current["open"])
+                self.assertIn(f"{name} cannot be read", " / ".join(current["closed"]))
+
+    def test_positive_control_a_log_that_is_not_plain_text_closes_the_bet(self):
+        folder = self.bet(kind="small", sessions="2", logged=2)
+        bets.append_event(self.harness, "b1", "Drift check", "STOP. the same case again", now=self.now)
+        self.assertEqual(self.state()["sessions"], 2)
+        for name in ("log.md", "checks.md"):
+            with self.subTest(name=name):
+                good = (folder / name).read_bytes()
+                for coded in (good.decode().encode("utf-16-le"), good.decode().encode("utf-16"), b"\xff\xfe" + good):
+                    (folder / name).write_bytes(coded)
+                    current = self.state()
+                    self.assertFalse(current["open"])
+                    self.assertIn(f"{name} is not", " / ".join(current["closed"]))
+                (folder / name).write_bytes(good)
+
+    def test_an_empty_card_is_a_closed_bet_and_does_not_hide_the_others(self):
+        self.bet("b1", kind="small")
+        self.bet("b2", kind="small")
+        (self.harness / "board" / "bets" / "b1" / "card.md").write_text("")
+        self.assertIn("card.md is empty", self.reasons("b1"))
+        done = self.tool("list")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("CLOSED b1", done.stdout)
+        self.assertIn("OPEN   b2", done.stdout)
+
+    def test_numbers_too_long_to_be_a_budget(self):
+        folder = self.bet(kind="small", sessions="9" * 5000)
+        self.assertIn("sets no session budget", self.reasons())
+        self.bet(kind="small")
+        (folder / "checks.md").write_text(f"Drift check 2030-06-01T10:00Z at abc, {'9' * 5000} sessions logged: STOP. x\n")
+        self.assertTrue(self.state()["open"])                  # not a line the tool wrote, so not a check
+
+    def test_what_counts_as_a_session(self):
+        folder = self.bet(kind="small")
+        (folder / "log.md").write_text("# Log\n\n## one\nDid: x## not a heading\n##  \n## \t\n##two\n### three\n"
+                                       "  ## four\n## five\n")
+        self.assertEqual(self.state()["sessions"], 2)
 
     def test_the_template_card_is_not_open(self):
         folder = self.harness / "board" / "bets" / "b1"
@@ -257,6 +340,27 @@ class DriftTest(Base):
         self.assertFalse(current["open"])
         self.assertEqual(current["needs_review"], ["the last drift check said STOP"])
         bets.append_event(self.harness, "b1", "Review", "continue with a new plan", now=self.now)
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_positive_control_a_review_does_not_stand_in_for_a_drift_check(self):
+        self.bet(kind="small", logged=2)
+        self.assertIn("2 sessions have had no drift check", self.reasons())
+        bets.append_event(self.harness, "b1", "Review", "continue, the measure moved", now=self.now)
+        current = self.state()
+        self.assertEqual(current["unchecked"], 2)
+        self.assertIn("2 sessions have had no drift check", self.reasons())
+        self.verdict("ON TRACK")
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_positive_control_a_stop_stands_until_a_review_answers_it(self):
+        self.bet(kind="small", logged=1)
+        self.verdict("STOP", "the same case again")
+        self.log()
+        self.verdict("ON TRACK", "looks better")
+        current = self.state()
+        self.assertFalse(current["open"])
+        self.assertEqual(current["needs_review"], ["a drift check said STOP and no direction review has decided since"])
+        bets.append_event(self.harness, "b1", "Review", "continue with the new plan", now=self.now)
         self.assertTrue(self.state()["open"], self.reasons())
 
     def test_positive_control_two_drifts_in_five_close_the_bet(self):

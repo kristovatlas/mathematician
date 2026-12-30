@@ -94,17 +94,28 @@ require the check to find it.
 which it may only add, and which may only grow. `check_writes.py` reports
 what falls outside.
 
-- `--role NAME` looks at the files on disk against the last commit. It
-  includes files that git is told to ignore inside the harness, and files
-  whose changes an index flag would hide.
+- `--role NAME` reads every file of the installed harness from disk and
+  compares it, byte for byte, with the last commit; it does the same for
+  what is staged. It does not ask git which files changed, so ignore
+  rules, index flags, attributes and filters hide nothing. A repository of
+  its own inside the harness, and anything that is not an ordinary file,
+  is reported whatever the role.
 - `--since REV` looks at each commit from REV to now, and holds it against
-  the role named in the last line of its message. A commit that touches
-  the harness and names no role is listed; the status page shows those to
-  the human, who is the only one supposed to make them.
-- The table is read from the commit it compares against (REV, or the last
-  commit), never from the files on disk, so a role that widens its own row
-  during a run gains nothing by it. The prompts, the tools and the
-  settings the human chose are outside every role's row.
+  the role named in the last `Role:` line of its message. A merge is held
+  to what it changed itself: the paths where its result differs from every
+  parent. A commit that touches the harness and names no role is listed;
+  the status page shows those to the human, who is the only one supposed
+  to make them.
+- The table is read from a commit, never from the files on disk, so a
+  role that widens its own row during a run gains nothing by it: from the
+  last commit for `--role`, and from REV for `--since` (or, if REV is
+  older than the harness, from the first commit that holds a table). When
+  a later commit that names no role changes the table, it is taken to be
+  the human's and the commits after it are held against the new table.
+  The prompts, the tools and the settings the human chose are outside
+  every role's row.
+- "May only grow" means that every line that was there is still there, in
+  order and unchanged. It is tested on the bytes of the file.
 - If it cannot do its work (no git, no repository, a directory it cannot
   read) it prints `NOT CHECKED` and fails.
 
@@ -200,15 +211,23 @@ What is checked, and how far to trust it.
 
 **The lane check**
 
-- It reads git as it finds it. A setting in the repository's own git
-  configuration, or a board directory replaced by a link to somewhere
-  else, can hide a change from it.
 - It does not look in a stash or on another branch.
 - It trusts the role named in a commit message. A role that names another
-  role in its commit is held against that role's row. The drift check is
-  asked to compare the lead's commits with the lead's row.
+  role in its commit is held against that role's row, and a role that
+  names none passes as the human. The second kind is listed for the human
+  on the status page; that listing is the only check on it, and it is also
+  how a change to the table itself would be noticed.
 - Files outside the harness are checked only against one yes-or-no
-  setting per role: may this role change project files at all.
+  setting per role: may this role change project files at all. They are
+  found through `git status`, which does not show ignored files.
+- When the harness sits at the top of a project, and not in a directory of
+  its own, only `board/`, `roles/`, `tools/` and `SOURCE.json` count as
+  the harness.
+- It compares bytes. A checkout that converts line endings or passes
+  files through a filter shows every such file as changed.
+- A board directory replaced by a link to somewhere else is reported as a
+  change, but what lies behind the link is not looked at.
+- Empty directories are not reported.
 
 **The gates on a bet**
 
@@ -218,6 +237,10 @@ What is checked, and how far to trust it.
 - The drift check and the direction review may both add lines to a bet's
   record of checks. Nothing but their prompts stops one writing a line in
   the other's name.
+- The end date on a card is counted in UTC.
+- `bets.py sign` signs the card that is on disk. It prints the title, the
+  budget and the card's fingerprint, and says when the card differs from
+  the last commit, but it cannot know which version the human read.
 - A sign-off records a name. It does not prove who typed the command. The
   status page shows every sign-off so that one the human did not give
   would be seen.

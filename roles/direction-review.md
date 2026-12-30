@@ -37,8 +37,10 @@ succeeds completely, how much closer is the problem to solved?**
    discharged if it works, chance it works, cost, and what is learned if it
    fails. Then decide for each: continue, pause, close, or start. Set the
    card's status, add a dated line to its history, and record the decision
-   with `tools/bets.py review <bet> "<decision and reason>"`, which also
-   starts the count of drift verdicts again.
+   with `tools/bets.py review <bet> "<decision and reason>"`. That line
+   answers a STOP and starts the count of DRIFT verdicts again. It does
+   not stand in for a drift check: sessions that have not been checked
+   still wait for one.
 5. **Handle your notes.** Each gets one of: start a bet, add to a bet,
    retire, or not now. Move what you have handled to `board/inbox/done/`.
    Notes with other prefixes belong to other roles; leave them where they

@@ -11,15 +11,18 @@
 "check" prints OPEN and exits 0, or prints CLOSED with every reason and
 exits 1. A bet is open for work only if all of these hold:
 
-    - the card's status is "active"
+    - the card's status line reads exactly "active"
     - a main bet carries the human's sign-off, and the card has not changed
-      since then (its status line and its history section may change)
+      since then (its first status line may change, and so may its history
+      if that is the card's last section)
     - a small bet's session budget is within the limit for small bets
-    - the session budget is set and not spent, and the end date has not passed
-    - the newest drift check did not say STOP, and fewer than two of the
-      last five said DRIFT; a direction review starts that count again
-    - fewer than the allowed number of sessions have gone without a drift
-      check
+    - the session budget is set and not spent, and the end date has not
+      passed (dates are counted in UTC)
+    - no drift check since the last direction review said STOP, and fewer
+      than two of the last five said DRIFT
+    - fewer than the allowed number of sessions have been logged since the
+      last drift check; a direction review does not stand in for one
+    - the card, the log and the record of checks can all be read as text
 
 A session is one "## " entry in the bet's log.md. The limits and the
 sign-offs are kept in board/gates.json, which no role may write: "sign" is
@@ -46,8 +49,28 @@ import board  # noqa: E402
 
 GATES = {"small_bet_sessions": 5, "unchecked_sessions": 2, "signed": {}}
 VERDICTS = ("ON TRACK", "DRIFT", "STOP")
+STATUSES = ("proposed", "active", "paused", "won", "closed")
 WINDOW, DRIFTS = 5, 2
-EVENT = re.compile(r"^(Drift check|Review) (\S+) at (\S+), (\d+) sessions? logged: (.*)$", re.M)
+EVENT = re.compile(r"^(Drift check|Review) (\S+) at (\S+), (\d{1,9}) sessions? logged: (.*)$", re.M)
+SESSION = re.compile(r"^## [ \t]*(\S.*)$", re.M)
+
+
+def read_text(path):
+    """(text, None), or ("", why) for a file that is there and cannot be
+    read as plain text. A missing file reads as empty."""
+    path = Path(path)
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return "", None
+    except OSError as exc:
+        return "", f"cannot be read ({exc.strerror or exc})"
+    if b"\0" in data:
+        return "", "is not plain text (it holds zero bytes)"
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return "", "is not UTF-8 text"
 
 
 def load_gates(harness):
@@ -70,21 +93,36 @@ def load_gates(harness):
 
 
 def covered(card):
-    """The card without its history section: the part a sign-off covers, and
-    the only part the gates read."""
-    kept, history = [], False
-    for line in card.replace("\r\n", "\n").split("\n"):
-        if line.startswith("## "):
-            history = line[3:].strip().lower() == "history"
-        if not history:
-            kept.append(line.rstrip())
-    return "\n".join(kept)
+    """The card without its history: the part a sign-off covers, and the
+    only part the gates read. The history is the card's last section, and
+    only if that section is headed "History"."""
+    lines = [line.rstrip() for line in card.replace("\r\n", "\n").split("\n")]
+    headings = [index for index, line in enumerate(lines) if line.startswith("## ")]
+    if headings and lines[headings[-1]][3:].strip().lower() == "history":
+        lines = lines[:headings[-1]]
+    return "\n".join(lines)
+
+
+def status_line(fields):
+    """(status, as written): the status is one of STATUSES, or empty if the
+    first "Status:" line says anything else."""
+    match = re.search(r"^Status:(.*)$", fields, re.M)
+    written = match.group(1).strip() if match else ""
+    choices = [part.strip().lower() for part in written.split("|")]
+    if len(choices) > 1 and all(part in STATUSES for part in choices):
+        written = ""                    # the template's own list of choices: nothing has been chosen
+    return (written.lower() if written.lower() in STATUSES else ""), written
 
 
 def digest(card):
     """A fingerprint of everything on a card that a sign-off covers: all of
-    it except the status line and the history."""
-    kept = [line for line in covered(card).split("\n") if not line.startswith("Status:")]
+    it except the history and the one status line the gates read."""
+    kept, dropped = [], False
+    for line in covered(card).split("\n"):
+        if not dropped and line.startswith("Status:"):
+            dropped = True
+        else:
+            kept.append(line)
     return hashlib.sha256(("\n".join(kept).strip() + "\n").encode("utf-8")).hexdigest()
 
 
@@ -96,7 +134,7 @@ def bet_ids(harness):
 
 
 def whole_number(text):
-    match = re.fullmatch(r"\s*(\d+)\s*", text)
+    match = re.fullmatch(r"\s*(\d{1,9})\s*", text)
     return int(match.group(1)) if match else None
 
 
@@ -106,12 +144,20 @@ def state(harness, bet, now=None, gates=None):
     now = time.time() if now is None else now
     gates = load_gates(harness) if gates is None else gates
     folder = Path(harness) / "board" / "bets" / bet
-    card = board.read(folder / "card.md")
-    if not card:
-        raise SystemExit(f"no bet '{bet}': {folder / 'card.md'} is missing or empty")
-    sessions = re.findall(r"^## (.+)$", board.read(folder / "log.md"), re.M)
+    if not (folder / "card.md").is_file():
+        raise SystemExit(f"no bet '{bet}': {folder / 'card.md'} is missing")
+    closed, review = [], []
+    texts = {}
+    for name in ("card.md", "log.md", "checks.md"):
+        texts[name], problem = read_text(folder / name)
+        if problem:
+            closed.append(f"{name} {problem}")
+    card = texts["card.md"]
+    if not card.strip() and not closed:
+        closed.append("card.md is empty")
+    sessions = SESSION.findall(texts["log.md"])
     fields = covered(card)              # a line in the history section sets nothing
-    status = board.field(fields, "Status").lower()
+    status, written = status_line(fields)
     kind = board.field(fields, "Kind").lower()
     kind = "main" if kind.startswith("main") else "small" if kind.startswith("small") else kind
     budget = whole_number(board.field(fields, "Sessions"))
@@ -119,11 +165,12 @@ def state(harness, bet, now=None, gates=None):
     title = re.sub(rf"^Bet {re.escape(bet)}:\s*", "", board.first_line(card))
 
     events = [{"what": m.group(1), "when": m.group(2), "commit": m.group(3), "sessions": int(m.group(4)),
-               "text": m.group(5).strip()} for m in EVENT.finditer(board.read(folder / "checks.md"))]
+               "text": m.group(5).strip()} for m in EVENT.finditer(texts["checks.md"])]
     since_review = events[max((i for i, e in enumerate(events) if e["what"] == "Review"), default=-1) + 1:]
     verdicts = [next((v for v in VERDICTS if e["text"].startswith(v + ".")), "?")
                 for e in since_review if e["what"] == "Drift check"]
-    unchecked = max(0, len(sessions) - (events[-1]["sessions"] if events else 0))
+    checked = next((e["sessions"] for e in reversed(events) if e["what"] == "Drift check"), 0)
+    unchecked = max(0, len(sessions) - checked)
 
     record = gates["signed"].get(bet)
     if not isinstance(record, dict) or not record.get("card"):
@@ -131,11 +178,11 @@ def state(harness, bet, now=None, gates=None):
     else:
         signed = "yes" if record["card"] == digest(card) else "changed"
 
-    closed, review = [], []
     if "?" in verdicts:
         review.append("a drift check line in checks.md cannot be read")
     if status != "active":
-        closed.append(f'the card\'s status is "{status or "not set"}", not "active"')
+        shown = board.one_line(written)[:60] if written else "not set"
+        closed.append(f'the card\'s status is "{shown}", not "active"')
     if kind == "main":
         if signed == "no":
             closed.append("the human has not signed this main bet off")
@@ -155,12 +202,14 @@ def state(harness, bet, now=None, gates=None):
         try:
             last_day = time.strptime(until, "%Y-%m-%d")
         except ValueError:
-            closed.append(f'the end date "{until}" is not a date written as YYYY-MM-DD')
+            closed.append(f'the end date "{board.one_line(until)[:40]}" is not a date written as YYYY-MM-DD')
         else:
             if time.gmtime(now)[:3] > last_day[:3]:
-                review.append(f"the end date {until} has passed")
+                review.append(f"the end date {until} has passed (dates are counted in UTC)")
     if verdicts and verdicts[-1] == "STOP":
         review.append("the last drift check said STOP")
+    elif "STOP" in verdicts:
+        review.append("a drift check said STOP and no direction review has decided since")
     if verdicts[-WINDOW:].count("DRIFT") >= DRIFTS:
         review.append(f"{verdicts[-WINDOW:].count('DRIFT')} of the last {len(verdicts[-WINDOW:])} "
                       f"drift checks said DRIFT")
@@ -168,7 +217,8 @@ def state(harness, bet, now=None, gates=None):
     if unchecked >= gates["unchecked_sessions"]:
         drift_due.append(f"{unchecked} sessions have had no drift check")
 
-    return {"id": bet, "title": title, "status": status or "(not set)", "kind": kind or "-",
+    return {"id": bet, "title": title, "status": status or ("(unclear)" if written else "(not set)"),
+            "kind": kind or "-",
             "sessions": len(sessions), "budget": budget, "until": until, "signed": signed,
             "signed_by": (record or {}).get("by", "") if signed != "no" else "",
             "last_entry": sessions[-1] if sessions else "-",
@@ -202,9 +252,9 @@ def append_event(harness, bet, what, text, now=None):
 def sign(harness, bet, by, now=None):
     if not board.one_line(by):
         raise SystemExit("--by needs the name of the human who signs")
-    card = board.read(Path(harness) / "board" / "bets" / bet / "card.md")
-    if not card:
-        raise SystemExit(f"no bet '{bet}'")
+    card, problem = read_text(Path(harness) / "board" / "bets" / bet / "card.md")
+    if problem or not card.strip():
+        raise SystemExit(f"bet '{bet}' cannot be signed: its card.md {problem or 'is missing or empty'}")
     gates = load_gates(harness)
     gates["signed"][bet] = {"by": board.one_line(by), "card": digest(card),
                             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))}
@@ -264,7 +314,8 @@ def main(argv=None):
     harness = Path(args.harness).resolve() if args.harness else Path(__file__).resolve().parent.parent
 
     if args.action == "list":
-        states = [state(harness, bet) for bet in bet_ids(harness)]
+        gates = load_gates(harness)
+        states = [state(harness, bet, gates=gates) for bet in bet_ids(harness)]
         print(json.dumps(states, indent=1) if args.json else
               "\n".join(describe(s) for s in states) or "no bets yet")
         return 0
@@ -274,7 +325,21 @@ def main(argv=None):
         return 0 if current["open"] else 1
     if args.action == "sign":
         record = sign(harness, args.bet, args.by)
-        print(f"bet {args.bet} signed off by {record['by']} as it reads now (card {record['card'][:12]}).")
+        current = state(harness, args.bet)
+        print(f"bet {args.bet} signed off by {record['by']} as it reads now on this disk:")
+        print(f"    {current['title']}")
+        print(f"    kind: {current['kind']}; budget: {current['budget']} sessions; "
+              f"end date: {current['until'] or 'none'}")
+        print(f"    card {record['card']}")
+        card = harness / "board" / "bets" / args.bet / "card.md"
+        try:
+            pending = subprocess.run(["git", "-C", str(harness), "status", "--porcelain", "--", str(card)],
+                                     capture_output=True, timeout=60).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pending = b""
+        if pending:
+            print("note: the card on disk has changes that are not committed. You have signed the card on "
+                  "disk; if you read it somewhere else, read it here before relying on this.")
         print("A later change to the card, other than its status line and history, ends this sign-off.")
         return 0
     if args.action == "verdict":

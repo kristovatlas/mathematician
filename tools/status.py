@@ -53,6 +53,10 @@ NOT_BOARD = ("STATUS.md", "metrics/guard.jsonl", "metrics/notify-state.json", "m
              "metrics/checkin.json")
 
 
+# the line that names a commit's role; check_writes.py reads it the same way
+ROLE_LINE = re.compile(r"^Role:[ \t]*([A-Za-z0-9][A-Za-z0-9_-]*)", re.M)
+
+
 def ago(seconds):
     return notify.span(seconds) + " ago"
 
@@ -164,7 +168,7 @@ class Repo:
         last = {}
         for entry in self.run("log", "-n", "3000", "--grep=^Role:", "--format=%ct%x1f%B%x1e").split("\x1e"):
             when, _, message = entry.strip().partition("\x1f")
-            named = re.findall(r"^Role:[ \t]*(\S+)[ \t]*$", message, re.M)
+            named = ROLE_LINE.findall(message)
             if named and when.isdigit():
                 last.setdefault(named[-1], int(when))
         return last
@@ -177,7 +181,7 @@ class Repo:
         for entry in self.run("log", f"--since={int(since)}", "--no-merges", "--format=%h%x1f%s%x1f%B%x1e",
                               "--", *paths).split("\x1e"):
             parts = entry.strip().split("\x1f")
-            if len(parts) == 3 and not re.search(r"^Role:[ \t]*\S+[ \t]*$", parts[2], re.M):
+            if len(parts) == 3 and not ROLE_LINE.search(parts[2]):
                 found.append(f"{parts[0]} {one_line(parts[1])[:80]}")
         return found
 

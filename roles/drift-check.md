@@ -54,8 +54,9 @@ For each bet that has sessions without a check:
 
 You do not need to count. The tools close a bet by rule when its budget is
 spent, when its end date has passed, when two of the last five verdicts
-are DRIFT, and on STOP. The status page then lists the direction review as
-due.
+are DRIFT, and on STOP. A STOP stands until the direction review answers
+it, whatever later verdicts say. The status page then lists the direction
+review as due.
 
 Do not change the card, the budget or the direction. That is the direction
 review's job.

@@ -38,8 +38,10 @@ Standard library only.
 """
 import argparse
 import json
+import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -72,25 +74,59 @@ def source_files(name):
             if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
 
 
+def install_record(dest):
+    """What DEST/SOURCE.json records, if an install of this harness wrote it; else None."""
+    path = Path(dest) / "SOURCE.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(record, dict) and isinstance(record.get("commit"), str) and isinstance(record.get("installed"), str):
+        return record
+    return None
+
+
+def require_checkout():
+    """This script copies and compares from the directory it is in, so it
+    must be run from a checkout of the harness, never from a copy that was
+    installed in a project."""
+    if (SOURCE / "SOURCE.json").exists() or not (SOURCE / "board" / "bets" / "TEMPLATE").is_dir():
+        raise SystemExit(f"{SOURCE} is a copy installed in a project, not a checkout of the harness. Its board "
+                         f"belongs to that project. Run install.py from a checkout.")
+
+
 def preflight(dest):
     """Refuse, before anything is changed, a DEST that the install could
     damage or be misled by."""
+    require_checkout()
     dest = Path(dest)
     if dest.resolve() == SOURCE or SOURCE in dest.resolve().parents:
         raise SystemExit("DEST must be outside the harness checkout")
     if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
         raise SystemExit(f"{dest} is a link or a file; DEST must be a directory, or not exist yet")
-    installed = (dest / "SOURCE.json").is_file()
+    marker = dest / "SOURCE.json"
+    record = install_record(dest)
+    if record is None and (marker.exists() or marker.is_symlink()):
+        raise SystemExit(f"{marker} exists and is not the record of an install of this harness. Installing would "
+                         f"overwrite it. Install into a directory of its own, for example {dest / 'harness'}. "
+                         f"Nothing was changed.")
     for name in COPIED + ("board",):
         path = dest / name
         if path.is_symlink() or (path.exists() and not path.is_dir()):
             raise SystemExit(f"{path} is a link or a file, not a directory; nothing was changed")
-        if name in COPIED and path.exists() and not installed:
-            raise SystemExit(f"{path} exists and no install put it there (there is no {dest / 'SOURCE.json'}). "
+        if name in COPIED and path.exists() and record is None:
+            raise SystemExit(f"{path} exists and no install put it there (there is no install record in {marker}). "
                              f"Installing would replace it. Install into a directory of its own, "
                              f"for example {dest / 'harness'}. Nothing was changed.")
-    if (dest / "SOURCE.json").is_symlink() or (dest / "SOURCE.json").is_dir():
-        raise SystemExit(f"{dest / 'SOURCE.json'} is a link or a directory; nothing was changed")
+    for name in COPIED:
+        staging = dest / f"{name}.new"
+        if staging.is_symlink() or staging.exists():
+            ours = record is not None and record.get("incomplete") and staging.is_dir() and not staging.is_symlink()
+            if not ours:
+                raise SystemExit(f"{staging} exists and the install uses that name while it copies. Move it away "
+                                 f"first. Nothing was changed.")
     for template in sorted((SOURCE / "board").rglob("*")):
         target = dest / "board" / template.relative_to(SOURCE / "board")
         if target.is_symlink() or (target.exists() and target.is_dir() != template.is_dir()):
@@ -104,6 +140,22 @@ def preflight(dest):
         except notify.NotifyError as exc:
             raise SystemExit(f"{exc}; nothing was changed")
         bets.load_gates(dest)
+
+
+def writable(path):
+    """Let the owner change what was copied, whatever the checkout's modes were."""
+    def widen(target, is_dir):
+        if not os.path.islink(target):
+            os.chmod(target, stat.S_IMODE(os.stat(target).st_mode) | (0o700 if is_dir else 0o600))
+    if os.path.isdir(path) and not os.path.islink(path):
+        widen(path, True)
+        for folder, dirs, files in os.walk(path):
+            for name in dirs:
+                widen(os.path.join(folder, name), True)
+            for name in files:
+                widen(os.path.join(folder, name), False)
+    else:
+        widen(path, False)
 
 
 def install(dest):
@@ -120,6 +172,7 @@ def install(dest):
         if fresh.exists():
             shutil.rmtree(fresh)
         shutil.copytree(SOURCE / name, fresh, ignore=SKIP)
+        writable(fresh)
         if (dest / name).exists():
             shutil.rmtree(dest / name)
         fresh.rename(dest / name)
@@ -133,6 +186,7 @@ def install(dest):
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(template, target)
+            writable(target)
             created += 1
     (dest / "SOURCE.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return created, kept, commit, dirty
@@ -141,41 +195,68 @@ def install(dest):
 def verify(dest):
     """How DEST/roles and DEST/tools differ from this checkout: a list of
     lines, empty if they are the same."""
+    require_checkout()
     dest = Path(dest)
     found = []
+
+    def unreadable(exc):
+        found.append(f"cannot be read: {os.path.relpath(exc.filename, dest) if exc.filename else '?'}")
+
     for name in COPIED:
         source = source_files(name)
+        folders = {p.relative_to(SOURCE).as_posix() for p in (SOURCE / name).rglob("*")
+                   if p.is_dir() and "__pycache__" not in p.parts}
         if (dest / name).is_symlink() or not (dest / name).is_dir():
             found.append(f"missing or not a directory: {name}/")
             continue
-        there = {p.relative_to(dest).as_posix(): p for p in sorted((dest / name).rglob("*"))
-                 if p.is_file() or p.is_symlink()}
+        there = {}
+        for folder, dirs, files in os.walk(dest / name, onerror=unreadable):
+            inside = Path(folder).relative_to(dest).as_posix()
+            for entry in dirs:
+                if os.path.islink(os.path.join(folder, entry)):
+                    there[f"{inside}/{entry}"] = Path(folder, entry)
+                elif f"{inside}/{entry}" not in folders:
+                    found.append(f"added: {inside}/{entry}/")
+            for entry in files:
+                there[f"{inside}/{entry}"] = Path(folder, entry)
         for path in sorted(set(source) | set(there)):
             if path not in there:
                 found.append(f"missing: {path}")
             elif path not in source:
                 found.append(f"added: {path}")
-            elif there[path].is_symlink() or there[path].read_bytes() != source[path].read_bytes():
-                found.append(f"changed: {path}")
+            else:
+                mode = os.lstat(there[path]).st_mode
+                if not stat.S_ISREG(mode):
+                    found.append(f"changed: {path} (no longer an ordinary file)")
+                    continue
+                try:
+                    same = there[path].read_bytes() == source[path].read_bytes()
+                except OSError:
+                    found.append(f"cannot be read: {path}")
+                    continue
+                if not same:
+                    found.append(f"changed: {path}")
+                elif (mode & 0o100) != (source[path].stat().st_mode & 0o100):
+                    found.append(f"changed: {path} (whether it may be run as a program)")
     return found
 
 
 def cmd_verify(dest):
     found = verify(dest)
-    recorded = {}
-    try:
-        recorded = json.loads((Path(dest) / "SOURCE.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        found.append("missing or unreadable: SOURCE.json")
-    if isinstance(recorded, dict) and recorded.get("incomplete"):
+    recorded = install_record(dest)
+    if recorded is None:
+        found.append("missing, or not the record of an install: SOURCE.json")
+        recorded = {}
+    if recorded.get("incomplete"):
         found.append("the last install did not finish: run the install again")
     for name in COPIED:
-        if (Path(dest) / f"{name}.new").exists():
+        staging = Path(dest) / f"{name}.new"
+        if staging.exists() or staging.is_symlink():
             found.append(f"left over from an install that did not finish: {name}.new/")
     commit, dirty = source_commit()
     for line in found:
         print(line)
-    if isinstance(recorded, dict) and recorded.get("commit") not in (None, commit):
+    if recorded.get("commit") not in (None, commit):
         print(f"note: {dest} was installed from commit {str(recorded.get('commit'))[:12]} and this checkout is "
               f"at {commit[:12]}. Differences may only mean an older version: check that commit out to be sure.")
     if dirty:
@@ -201,6 +282,7 @@ def main(argv=None):
         if any(chosen) or args.notify or args.notify_to:
             parser.error("--verify takes only DEST")
         return cmd_verify(args.dest)
+    require_checkout()
     _, source_roles = models.load(SOURCE)
     models.assign({}, source_roles, *chosen)          # refuse a wrong choice before copying anything
     notify.configure({}, args.notify, args.notify_to, to_flag="--notify-to")

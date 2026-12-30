@@ -7,7 +7,8 @@
 > A main bet needs the human's sign-off, given with `tools/bets.py sign
 > <id> --by <name>`. It covers the card as it reads at that moment: a
 > later change to anything except the status line and the history section
-> ends it. Remove these instruction lines before asking for the sign-off.
+> ends it. The history must stay the last section. Remove these
+> instruction lines before asking for the sign-off.
 
 Status: proposed | active | paused | won | closed
 Kind: main | small
@@ -37,7 +38,7 @@ Kind: main | small
 ## Budget
 
 Sessions:        > a whole number of lead sessions; the bet closes when they are used
-Until:           > optional end date as YYYY-MM-DD; the bet closes after it
+Until:           > optional end date as YYYY-MM-DD, counted in UTC; the bet closes after it
 CPU-hours:       > for long computations, as a guide for the resource manager
 Small-step allowance:      > work on anything not named here before a proposal is needed
 Lead profile:              > which profile in `models.json` the lead is started with on this bet, if it has several

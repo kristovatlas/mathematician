@@ -11,7 +11,8 @@
               role named in the last "Role: <name>" line of its message.
               A commit that names no role and touches the harness is
               listed: the status page shows those to the human, who knows
-              which ones are their own.
+              which ones are their own. A merge is held to what it changed
+              itself: the paths where its result differs from every parent.
 
 Lanes are set in roles/permissions.json. In a pattern "*" stays inside one
 directory and "**" crosses directories. A pattern may begin with
@@ -24,10 +25,21 @@ table says, no role may change roles/, tools/ or SOURCE.json, and no role
 may change or remove a request to the human (inbox/ALERT-*) once it exists.
 The status page and the tools' machine-local records are not checked.
 
-The table is read from the commit compared against (HEAD, or REV), never
-from the files on disk. Files hidden from git are looked for as well:
-ignored files inside the harness, and harness files carrying an index flag
-that stops git from noticing changes.
+How the files of the harness are compared. Every file of the installed
+harness is read from disk and compared, byte for byte, with the last
+commit, and so is what has been staged. Git is not asked which files
+changed, so ignore rules, index flags, attributes and filters hide
+nothing. A repository of its own inside the harness is reported. Project
+files outside the harness are taken from "git status", which does not show
+ignored files.
+
+Which table is used. For --role, the table in the last commit. For
+--since, the table in REV; if REV is older than the harness, the table in
+the first later commit that holds one. A later commit that names no role
+and changes the table is taken to be the human's, and the commits after it
+are held against the new table. The table on disk is used only when the
+harness has never been committed, and then every file of it counts as
+changed.
 
 This check detects mistakes; it does not confine. A role that can run
 commands can get round a check that runs from files it can write. For a
@@ -45,9 +57,11 @@ if (__name__ == "__main__" and sys.path and not sys.flags.isolated
     sys.path.pop(0)                 # import nothing from the directory being checked
 
 import argparse  # noqa: E402
+import hashlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
+import stat  # noqa: E402
 import subprocess  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -148,34 +162,172 @@ def judge(path, rules, prefix, existed, only_added):
     return reason
 
 
-def working_tree(git, prefix):
-    """Every path that differs between HEAD and the files on disk, and the
-    harness paths that git has been told not to look at."""
-    found, hidden = set(), {}
-    parts = [prefix + name for name in PARTS]
+def text(raw):
+    """A path as git prints it and as it is on disk, in one spelling."""
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def harness_roots(prefix):
+    return [prefix.rstrip("/")] if prefix else list(PARTS)
+
+
+def blob_id(data, like):
+    """The id git gives a file with this content, in the repository's own hash."""
+    digest = hashlib.sha1() if len(like) == 40 else hashlib.sha256()
+    digest.update(b"blob %d\0" % len(data))
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def committed_entries(git, revision, prefix):
+    """{path: (mode, kind, id)} for everything of the harness in a commit."""
+    if revision is None:
+        return {}
+    found = {}
+    for entry in git.lines("ls-tree", "-r", "-z", revision, "--", *harness_roots(prefix)):
+        meta, _, path = entry.partition("\t")
+        parts = meta.split()
+        if len(parts) == 3 and inner_path(path, prefix) is not None:
+            found[path] = tuple(parts)
+    return found
+
+
+def on_disk(top, prefix):
+    """Every file, link and other entry of the harness on disk, as
+    {path: full path in bytes}, and the directories inside it that hold a
+    repository of their own."""
+    base = os.fsencode(str(top))
+    found, nested = {}, []
+
+    def relative(full):
+        return text(os.path.relpath(full, base))
+
+    def stop(exc):
+        raise CannotCheck(f"{show(text(os.fsencode(exc.filename or '?')))} cannot be read: {exc.strerror}")
+
+    for root in harness_roots(prefix):
+        start = os.path.join(base, root.encode("utf-8", "surrogateescape"))
+        if os.path.islink(start) or not os.path.isdir(start):
+            if os.path.lexists(start):
+                found[root] = start
+            continue
+        for folder, dirs, files in os.walk(start, onerror=stop):
+            if b".git" in dirs or b".git" in files:
+                nested.append(relative(folder))
+                dirs[:] = [name for name in dirs if name != b".git"]
+                files = [name for name in files if name != b".git"]
+            for name in dirs:
+                if os.path.islink(os.path.join(folder, name)):
+                    found[relative(os.path.join(folder, name))] = os.path.join(folder, name)
+            for name in files:
+                found[relative(os.path.join(folder, name))] = os.path.join(folder, name)
+    return found, nested
+
+
+def disk_entry(full, modes):
+    """(mode, content) of what is on disk at a path, as git would record
+    it; mode "other" for what git cannot record, "unreadable" on failure."""
+    try:
+        info = os.lstat(full)
+        if stat.S_ISLNK(info.st_mode):
+            return "120000", os.readlink(full)
+        if not stat.S_ISREG(info.st_mode):
+            return "other", b""
+        with open(full, "rb") as handle:
+            data = handle.read()
+        return ("100755" if modes and info.st_mode & 0o100 else "100644"), data
+    except OSError:
+        return "unreadable", b""
+
+
+def grows(old, new):
+    """Does `new` hold every line of `old`, in order, with none changed?"""
+    wanted = old.split(b"\n")
+    if wanted and wanted[-1] == b"":
+        wanted.pop()                    # the end of the last line, not a line
+    at = 0
+    for line in new.split(b"\n"):
+        if at < len(wanted) and line == wanted[at]:
+            at += 1
+    return at == len(wanted)
+
+
+def working_tree(git, prefix, head):
+    """What differs between the last commit and the files on disk.
+    Returns (changed paths, {path: why it is refused whatever the lane},
+    a function saying whether a changed path only grew)."""
+    committed = committed_entries(git, head, prefix)
+    disk, nested = on_disk(git.top, prefix)
+    modes = git.raw("config", "--bool", "core.fileMode").stdout.strip() != b"false"
+    changed, refused, contents = set(), {}, {}
+    for path, full in disk.items():
+        mode, data = disk_entry(full, modes)
+        contents[path] = (mode, data)
+        before = committed.get(path)
+        same = (before is not None and before[1] == "blob" and mode not in ("other", "unreadable")
+                and before[2] == blob_id(data, before[2])
+                and (before[0] == mode or (not modes and before[0] != "120000" and mode != "120000")))
+        if not same:
+            changed.add(path)
+        if mode == "other":
+            refused[path] = "not an ordinary file"
+        elif mode == "unreadable":
+            refused[path] = "it cannot be read, so it cannot be checked"
+    for path, before in committed.items():
+        if path not in disk:
+            changed.add(path)
+            if before[1] == "commit":
+                refused[path] = "a repository inside the harness: this check cannot see into it"
+    for folder in nested:
+        changed.add(folder)
+        refused[folder] = "a repository of its own inside the harness, which hides its files from git"
+
+    roots = harness_roots(prefix)
+    staged = {}                         # what is staged and differs from the last commit
+    if head:
+        names = git.lines("diff-index", "--cached", "--no-renames", "--name-only", "-z", head, "--", *roots)
+    else:
+        names = [entry.partition("\t")[2] for entry in git.lines("ls-files", "-s", "-z", "--", *roots)]
+    wanted = {name for name in names if inner_path(name, prefix) is not None}
+    if wanted:
+        for entry in git.lines("ls-files", "-s", "-z", "--", *roots):
+            meta, _, path = entry.partition("\t")
+            if path in wanted and len(meta.split()) == 3:
+                staged[path] = meta.split()[1]
+    changed |= wanted
+
     status = ["-c", "status.renames=false", "status", "--porcelain=v1", "-z", "--untracked-files=all",
               "--ignore-submodules=none"]
     entries = git.lines(*status, strict=True)
-    entries += [e for e in git.lines(*status, "--ignored=traditional", "--", *parts, strict=True)
-                if e.startswith("!! ")]
     index = 0
     while index < len(entries):
         entry = entries[index]
         index += 1
         if len(entry) < 4:
             continue
-        found.add(entry[3:].rstrip("/"))
-        if entry.startswith("!! "):
-            hidden[entry[3:].rstrip("/")] = "ignored by git"
+        paths = [entry[3:].rstrip("/")]
         if entry[0] in "RC" or entry[1] in "RC":      # the next field is the old path
-            found.add(entries[index])
+            paths.append(entries[index])
             index += 1
-    for entry in git.lines("ls-files", "-v", "-z", "--", *parts):
-        tag, _, path = entry.partition(" ")
-        if tag == "S" or tag.islower():
-            found.add(path)
-            hidden[path] = "an index flag hides its changes from git"
-    return found, hidden
+        changed.update(path for path in paths if inner_path(path, prefix) is None)
+
+    def only_added(path):
+        before = committed.get(path)
+        if before is None or before[1] != "blob" or before[0] == "120000":
+            return False
+        old = git.raw("cat-file", "blob", before[2])
+        if old.returncode != 0:
+            raise CannotCheck(f"git could not show the committed {show(path)}")
+        mode, data = contents.get(path, ("missing", b""))
+        if mode not in ("100644", "100755") or not grows(old.stdout, data):
+            return False
+        if path in staged:
+            kept = git.raw("cat-file", "blob", staged[path])
+            if kept.returncode != 0 or not grows(old.stdout, kept.stdout):
+                return False
+        return True
+
+    return changed, refused, only_added
 
 
 def tree_lookup(git, revision):
@@ -189,48 +341,45 @@ def tree_lookup(git, revision):
     return existed
 
 
-def growth_test(git, old, new=None):
-    """A function saying whether the change to a path added lines only."""
-    def only_added(path):
-        args = ["diff", "--numstat", "-z", "--no-renames", old] + ([new] if new else []) + ["--", path]
-        for entry in git.lines(*args):
-            parts = entry.split("\t")
-            if len(parts) < 3 or parts[1] != "0":
-                return False
-        return True
-    return only_added
-
-
 def show(text):
     return "".join(ch if ch.isprintable() and ch != "\\" else ch.encode("unicode_escape", "backslashreplace").decode()
                    for ch in text)
 
 
-def load_permissions(git, prefix, revision, harness):
-    """The table as committed at `revision`; the file on disk only if the
-    harness has never been committed."""
+def table_at(git, prefix, revision):
+    """The table as committed at `revision`, or None if that commit has none."""
     shown = git.raw("show", f"{revision}:{prefix}roles/permissions.json")
+    if shown.returncode != 0:
+        return None
     try:
-        if shown.returncode == 0:
-            return json.loads(shown.stdout.decode("utf-8")), True
-        return json.loads((harness / "roles" / "permissions.json").read_text(encoding="utf-8")), False
-    except (OSError, ValueError) as exc:
-        raise CannotCheck(f"roles/permissions.json cannot be read: {exc}")
+        table = json.loads(shown.stdout.decode("utf-8"))
+    except ValueError as exc:
+        raise CannotCheck(f"roles/permissions.json in commit {revision[:12]} cannot be read: {exc}")
+    if not isinstance(table, dict) or not all(isinstance(rules, dict) for rules in table.values()):
+        raise CannotCheck(f"roles/permissions.json in commit {revision[:12]} is not a table of roles")
+    return table
 
 
-def check_tree(git, role, permissions, prefix, out):
-    paths, hidden = working_tree(git, prefix)
-    has_head = git.raw("rev-parse", "--verify", "-q", "HEAD^{commit}").returncode == 0
-    existed = tree_lookup(git, "HEAD" if has_head else None)
-    only_added = growth_test(git, "HEAD" if has_head else git.empty_tree())
+def check_tree(git, role, harness, prefix, out):
+    head = "HEAD" if git.raw("rev-parse", "--verify", "-q", "HEAD^{commit}").returncode == 0 else None
+    permissions = table_at(git, prefix, "HEAD") if head else None
+    if permissions is None:
+        try:
+            permissions = json.loads((harness / "roles" / "permissions.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise CannotCheck(f"roles/permissions.json cannot be read: {exc}")
+        out("note: the harness has never been committed, so its own files all count as changed")
+    if not isinstance(permissions, dict) or not isinstance(permissions.get(role), dict):
+        known = ", ".join(sorted(permissions)) if isinstance(permissions, dict) else "none"
+        raise CannotCheck(f"unknown role '{role}'; known: {known}")
+    paths, refused, only_added = working_tree(git, prefix, head)
+    existed = tree_lookup(git, head)
     bad = 0
     for path in sorted(paths):
+        inner = inner_path(path, prefix)
         reason = judge(path, permissions[role], prefix, existed, only_added)
-        if path in hidden and not machine_local(inner_path(path, prefix)):
-            if hidden[path].startswith("an index flag"):
-                reason = hidden[path]
-            elif reason:
-                reason += f" ({hidden[path]})"
+        if path in refused and not (inner is not None and machine_local(inner)):
+            reason = refused[path]
         if reason:
             bad += 1
             out(f"outside the lane of '{role}': {show(path)}: {reason}")
@@ -239,27 +388,53 @@ def check_tree(git, role, permissions, prefix, out):
 
 
 def role_named(message):
-    found = re.findall(r"^Role:[ \t]*(\S+)[ \t]*$", message, re.M)
+    """The role a commit message names in its last "Role:" line, or None."""
+    found = re.findall(r"^Role:[ \t]*([A-Za-z0-9][A-Za-z0-9_-]*)", message, re.M)
     return found[-1] if found else None
 
 
-def check_history(git, since, permissions, prefix, out):
+def tree_changes(git, old, new):
+    """{path: (mode before, mode after)} between two commits or trees."""
+    entries = git.lines("diff-tree", "-r", "--no-renames", "--raw", "-z", old, new)
+    found = {}
+    for meta, path in zip(entries[0::2], entries[1::2]):
+        parts = meta.lstrip(":").split()
+        if len(parts) >= 5:
+            found[path] = (parts[0], parts[1])
+    return found
+
+
+def check_history(git, since, prefix, out):
     start = git("rev-parse", "--verify", f"{since}^{{commit}}").strip()
     if git.raw("merge-base", "--is-ancestor", start, "HEAD").returncode != 0:
         raise CannotCheck(f"{since} is not an earlier point of the current history")
-    commits = git("rev-list", "--reverse", "--no-merges", f"{start}..HEAD").split()
-    merges = len(git("rev-list", "--merges", f"{start}..HEAD").split())
-    bad = unnamed = 0
+    commits = git("rev-list", "--reverse", "--topo-order", f"{start}..HEAD").split()
+    permissions = table_at(git, prefix, start)
+    if permissions is None:
+        for commit in commits:
+            permissions = table_at(git, prefix, commit)
+            if permissions is not None:
+                out(f"note: {since} is older than the harness; the lanes are read from commit {commit[:12]}, "
+                    f"the first that holds them")
+                break
+    if permissions is None:
+        raise CannotCheck("no commit since then holds roles/permissions.json: the harness has not been committed")
+    bad = unnamed = merges = 0
     for commit in commits:
         message = git("log", "-1", "--format=%B", commit)
         subject = show(message.strip().split("\n")[0][:70])
         parents = git("rev-list", "--parents", "-n", "1", commit).split()[1:]
         old = parents[0] if parents else git.empty_tree()
-        paths = git.lines("diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", old, commit)
+        changes = tree_changes(git, old, commit)
+        if len(parents) > 1:            # a merge: only what differs from every parent is its own
+            merges += 1
+            for parent in parents[1:]:
+                other = tree_changes(git, parent, commit)
+                changes = {path: modes for path, modes in changes.items() if path in other}
+        paths = sorted(changes)
         role = role_named(message)
-        if role not in permissions:
-            touched = [p for p in paths if inner_path(p, prefix) is not None
-                       and not machine_local(inner_path(p, prefix))]
+        touched = [p for p in paths if inner_path(p, prefix) is not None and not machine_local(inner_path(p, prefix))]
+        if not isinstance(permissions.get(role), dict):
             if role is not None:
                 bad += 1
                 out(f"commit {commit[:12]} names a role that does not exist ('{show(role)}'): {subject}")
@@ -267,18 +442,33 @@ def check_history(git, since, permissions, prefix, out):
                 unnamed += 1
                 out(f"commit {commit[:12]} names no role and changes {len(touched)} harness "
                     f"path{'s' if len(touched) != 1 else ''}: {subject}")
+                if prefix + "roles/permissions.json" in paths:
+                    later = table_at(git, prefix, commit)
+                    if later is not None:
+                        permissions = later
+                        out(f"note: commit {commit[:12]} names no role and changes the lanes; it is taken to be "
+                            f"the human's, and later commits are held against it")
             continue
         existed = tree_lookup(git, parents[0] if parents else None)
-        only_added = growth_test(git, old, commit)
-        for path in sorted(paths):
+
+        def only_added(path, old=old, commit=commit, changes=changes):
+            if "120000" in changes[path] or "160000" in changes[path]:
+                return False            # a link or a repository is not a file that grew
+            before = git.raw("cat-file", "blob", f"{old}:{path}")
+            after = git.raw("cat-file", "blob", f"{commit}:{path}")
+            return before.returncode == 0 and after.returncode == 0 and grows(before.stdout, after.stdout)
+
+        for path in paths:
             reason = judge(path, permissions[role], prefix, existed, only_added)
+            if "160000" in changes[path] and inner_path(path, prefix) is not None:
+                reason = "a repository inside the harness: this check cannot see into it"
             if reason:
                 bad += 1
                 out(f"outside the lane of '{role}' in commit {commit[:12]}: {show(path)}: {reason}")
     out(f"history since {start[:12]}: {len(commits)} commits, {bad} changes outside a lane, "
         f"{unnamed} commits that name no role and touch the harness"
-        + (f", {merges} merges not looked into" if merges else "")
-        + ("" if commits or merges else " (REV is the current commit, so there was nothing to look at)"))
+        + (f"; {merges} of the commits are merges, held to what they changed themselves" if merges else "")
+        + ("" if commits else " (REV is the current commit, so there was nothing to look at)"))
     return bad
 
 
@@ -297,11 +487,13 @@ def locate(harness_arg):
         if done.returncode != 0:
             raise CannotCheck(f"{harness} is not inside a git repository")
         top = Path(done.stdout.decode("utf-8", "surrogateescape").strip())
-        outer = subprocess.run(["git", "-C", str(top.parent), "ls-files", "-z", "--", str(top)],
+        outer = subprocess.run(["git", "-C", str(top.parent), "ls-files", "-s", "-z", "--", str(top)],
                                capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         raise CannotCheck(f"git could not be run: {exc}")
-    if outer.returncode == 0 and outer.stdout:
+    # an outer repository that records this one as a submodule holds one entry of kind 160000 and no files
+    inside = [entry for entry in outer.stdout.split(b"\0") if entry and not entry.startswith(b"160000 ")]
+    if outer.returncode == 0 and inside:
         raise CannotCheck(f"{top} is a git repository inside another one that also tracks its files; "
                           f"check from the outer one")
     relative = harness.relative_to(top).as_posix()
@@ -326,15 +518,9 @@ def main(argv=None):
         git = Git(top)
         bad = 0
         if args.since:
-            permissions, _ = load_permissions(git, prefix, args.since, harness)
-            bad += check_history(git, args.since, permissions, prefix, print)
+            bad += check_history(git, args.since, prefix, print)
         if args.role:
-            permissions, committed = load_permissions(git, prefix, "HEAD", harness)
-            if args.role not in permissions:
-                raise CannotCheck(f"unknown role '{args.role}'; known: {', '.join(sorted(permissions))}")
-            if not committed:
-                print("note: the harness has never been committed, so its own files all count as changed")
-            bad += check_tree(git, args.role, permissions, prefix, print)
+            bad += check_tree(git, args.role, harness, prefix, print)
     except CannotCheck as exc:
         print(f"check_writes: NOT CHECKED: {exc}")
         return 1

@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -230,7 +231,107 @@ class HiddenTest(Project):
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn("bets/b2/card.md", done.stdout)
         self.assertIn("tools/fnmatch.py", done.stdout)
-        self.assertIn("ignored by git", done.stdout)
+
+    def test_positive_control_ignored_files_anywhere_in_the_harness_directory_are_seen(self):
+        self.path("extra.txt").write_text("x\n")
+        self.path("scratch").mkdir()
+        self.path("scratch/n.md").write_text("y\n")
+        with open(self.repo / ".gitignore", "a") as handle:
+            handle.write("harness/scratch/\nharness/extra.txt\n")
+        self.commit("ignore rules", "lead")
+        self.assertTrue(self.outside("lead", "harness/extra.txt"))
+        self.assertTrue(self.outside("lead", "harness/scratch/n.md"))
+
+    def test_positive_control_an_attribute_cannot_hide_a_rewritten_log(self):
+        log = self.path("board/bets/b1/log.md")
+        (self.repo / ".gitattributes").write_text("harness/board/bets/*/log.md working-tree-encoding=UTF-16LE\n"
+                                                  "harness/board/DIRECTION.md filter=quiet\n")
+        self.git("config", "filter.quiet.clean", "git show HEAD:harness/board/DIRECTION.md")
+        self.git("add", ".gitattributes")
+        self.git("commit", "-q", "-m", "attributes", "-m", "Role: lead")
+        log.write_bytes(log.read_text().encode("utf-16-le"))
+        self.path("board/DIRECTION.md").write_text("a new direction\n")
+        # the premise: asked what changed in these two files, git reports no line removed or changed
+        counted = self.git("diff", "--numstat", "HEAD", "--", "harness/board").split()
+        self.assertEqual([n for n in counted[1::3] if n != "0"], [], counted)
+        done = self.check("--role", "lead")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("log.md: this file may only grow", done.stdout)
+        self.assertIn("board/DIRECTION.md: outside this role's lane", done.stdout)
+
+    def test_positive_control_a_repository_inside_the_harness_is_reported(self):
+        for place in ("board/inbox/sub", "board/retired/sub", "board/checks/sub"):
+            with self.subTest(place=place):
+                self.path(place).mkdir()
+                self.path(place + "/deep.md").write_text("deep\n")
+                subprocess.run(["git", "init", "-q", str(self.path(place))], check=True)
+                done = self.check("--role", "drift-check")
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn(f"harness/{place}: a repository of its own inside the harness", done.stdout)
+                self.assertIn(f"harness/{place}/deep.md", done.stdout)
+                done = self.check("--role", "verifier")                         # even where the role may write
+                self.assertIn(f"harness/{place}: a repository of its own inside the harness", done.stdout)
+                shutil.rmtree(self.path(place))
+
+    def test_positive_control_a_board_directory_replaced_by_a_link_is_reported(self):
+        elsewhere = Path(self.tmp.name) / "elsewhere"
+        shutil.copytree(self.path("board"), elsewhere)
+        shutil.rmtree(self.path("board"))
+        os.symlink(elsewhere, self.path("board"))
+        done = self.check("--role", "direction-review")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("outside the lane of 'direction-review': harness/board: ", done.stdout)
+
+    def test_positive_control_what_is_not_an_ordinary_file_is_reported(self):
+        os.mkfifo(self.path("board/checks/pipe"))
+        done = self.check("--role", "verifier")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("board/checks/pipe: not an ordinary file", done.stdout)
+        os.unlink(self.path("board/checks/pipe"))
+        if os.geteuid() != 0:
+            self.path("board/GOAL.md").chmod(0)
+            self.addCleanup(self.path("board/GOAL.md").chmod, 0o644)
+            done = self.check("--role", "verifier")
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("board/GOAL.md: it cannot be read", done.stdout)
+
+    def test_positive_control_staged_and_then_put_back_is_still_seen(self):
+        direction = self.path("board/DIRECTION.md")
+        before = direction.read_text()
+        direction.write_text("mine\n")
+        self.git("add", "harness/board/DIRECTION.md")
+        direction.write_text(before)
+        self.assertTrue(self.outside("lead", "board/DIRECTION.md"))
+        self.git("reset", "-q")
+        log = self.path("board/bets/b1/log.md")
+        grown = log.read_text() + "\n## two\n"
+        log.write_text("# Log\n\n## rewritten\n")
+        self.git("add", "harness/board/bets/b1/log.md")
+        log.write_text(grown)
+        self.assertTrue(self.outside("lead", "log.md"))
+
+    def test_positive_control_a_change_of_mode_is_a_change(self):
+        self.path("board/DIRECTION.md").chmod(0o755)
+        self.assertTrue(self.outside("lead", "board/DIRECTION.md"))
+        self.git("config", "core.fileMode", "false")
+        self.assertFalse(self.outside("lead"))
+
+    def test_a_project_that_is_a_submodule_of_another_repository_is_checked(self):
+        outer = Path(self.tmp.name) / "outer"
+        outer.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(outer)], check=True)
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(outer / "proj")], check=True)
+        head = self.git("rev-parse", "HEAD").strip()
+        for args in (["update-index", "--add", "--cacheinfo", f"160000,{head},proj"],
+                     ["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "outer"]):
+            subprocess.run(["git", "-C", str(outer), *args], check=True)
+        script = outer / "proj" / "harness" / "tools" / "check_writes.py"
+        done = subprocess.run([sys.executable, str(script), "--role", "lead"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("0 changed paths", done.stdout)
+        (outer / "proj" / "harness" / "board" / "DIRECTION.md").write_text("mine\n")
+        done = subprocess.run([sys.executable, str(script), "--role", "lead"], capture_output=True, text=True)
+        self.assertIn("board/DIRECTION.md: outside this role's lane", done.stdout)
 
     def test_positive_control_git_exclude_file_does_not_hide_a_change(self):
         with open(self.repo / ".git" / "info" / "exclude", "a") as handle:
@@ -247,8 +348,8 @@ class HiddenTest(Project):
                 self.path("roles/permissions.json").write_text("{}\n")
                 done = self.check("--role", "lead")
                 self.assertEqual(done.returncode, 1, done.stdout)
-                self.assertIn("DIRECTION.md: an index flag hides its changes", done.stdout)
-                self.assertIn("permissions.json: an index flag hides its changes", done.stdout)
+                self.assertIn("board/DIRECTION.md: outside this role's lane", done.stdout)
+                self.assertIn("roles/permissions.json: no role may change", done.stdout)
                 self.git("update-index", flag.replace("--", "--no-"), "harness/board/DIRECTION.md",
                          "harness/roles/permissions.json")
                 self.git("checkout", "--", ".")
@@ -409,6 +510,157 @@ class HistoryTest(Project):
         done = self.since()
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn("board/DIRECTION.md", done.stdout)
+
+    def test_positive_control_a_merge_is_held_to_what_it_changed_itself(self):
+        with open(self.path("board/bets/b1/log.md"), "a") as handle:
+            handle.write("\n## two\n")
+        self.commit("session", "lead")
+        self.path("board/DIRECTION.md").write_text("mine\n")
+        self.path("board/gates.json").write_text('{"small_bet_sessions": 500}\n')
+        self.git("add", "-A")
+        tree = self.git("write-tree").strip()
+        merge = self.git("commit-tree", tree, "-p", "HEAD", "-p", "HEAD~1", "-m", "tidy", "-m", "Role: lead").strip()
+        self.git("reset", "-q", "--hard", merge)
+        done = self.since()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn(f"outside the lane of 'lead' in commit {merge[:12]}: harness/board/DIRECTION.md", done.stdout)
+        self.assertIn("harness/board/gates.json", done.stdout)
+        self.assertIn("1 of the commits are merges", done.stdout)
+
+    def test_a_merge_is_not_blamed_for_what_the_merged_commits_did(self):
+        self.git("checkout", "-q", "-b", "side")
+        with open(self.path("board/bets/b1/checks.md"), "a") as handle:
+            handle.write("a verdict\n")
+        self.commit("checked", "drift-check")
+        self.git("checkout", "-q", "main")
+        with open(self.path("board/bets/b1/log.md"), "a") as handle:
+            handle.write("\n## two\n")
+        self.commit("session", "lead")
+        self.git("merge", "-q", "--no-ff", "side", "-m", "merge the check", "-m", "Role: lead")
+        done = self.since()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("3 commits, 0 changes outside a lane", done.stdout)
+        self.git("checkout", "-q", "side")
+        self.path("board/DIRECTION.md").write_text("from the side\n")
+        side = self.commit("out of lane on the side", "drift-check")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "side", "-m", "merge again")
+        done = self.since()
+        self.assertEqual(done.returncode, 1)
+        blamed = [line for line in done.stdout.splitlines() if "DIRECTION.md" in line]
+        self.assertEqual(len(blamed), 1, done.stdout)
+        self.assertIn(f"'drift-check' in commit {side[:12]}", blamed[0])
+
+    def test_positive_control_a_merge_that_names_no_role_is_listed(self):
+        self.git("checkout", "-q", "-b", "side")
+        (self.repo / "proof.md").write_text("side\n")
+        self.commit("side work", "lead")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        self.path("tools/guard.py").write_text("print('fine')\n")
+        merge = self.commit("merge with an extra change")
+        done = self.since()
+        self.assertIn(f"commit {merge[:12]} names no role and changes 1 harness path", done.stdout)
+
+    def test_positive_control_the_lanes_of_an_older_start_come_from_a_commit_not_from_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "project"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "t@example.invalid")
+            git("config", "user.name", "t")
+            (repo / "proof.md").write_text("x\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "project start")
+            start = git("rev-parse", "HEAD").strip()
+            install.install(repo / "harness")
+            git("add", "-A")
+            git("commit", "-q", "-m", "install")
+            (repo / "harness" / "board" / "DIRECTION.md").write_text("mine\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "tidy", "-m", "Role: lead")
+            script = [sys.executable, str(repo / "harness" / "tools" / "check_writes.py"), "--since", start]
+            done = subprocess.run(script, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("is older than the harness; the lanes are read from commit", done.stdout)
+            table = repo / "harness" / "roles" / "permissions.json"
+            data = json.loads(table.read_text())
+            data["lead"]["write"].append("board/**")
+            table.write_text(json.dumps(data))
+            done = subprocess.run(script, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("harness/board/DIRECTION.md", done.stdout)
+
+    def test_the_human_s_change_to_the_lanes_holds_for_later_commits(self):
+        table = self.path("roles/permissions.json")
+        data = json.loads(table.read_text())
+        data["lead"]["write"].append("board/DIRECTION.md")
+        data["archivist"] = {"write": ["board/retired/*"]}
+        table.write_text(json.dumps(data))
+        human = self.commit("let the lead keep the direction file, and add a role")
+        self.path("board/DIRECTION.md").write_text("the lead's\n")
+        self.commit("direction", "lead")
+        self.path("board/retired/old.md").write_text("an idea\n")
+        self.commit("retire", "archivist")
+        done = self.since()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn(f"note: commit {human[:12]} names no role and changes the lanes", done.stdout)
+        self.assertIn("1 commits that name no role and touch the harness", done.stdout)
+
+    def test_positive_control_a_role_line_with_more_after_the_name_still_names_the_role(self):
+        for trailer in ("Role: lead (session 3)", "Role: lead\r", "Role:\tlead  ", "Role: lead."):
+            with self.subTest(trailer=trailer):
+                base = self.git("rev-parse", "HEAD").strip()
+                self.path("board/DIRECTION.md").write_text(f"mine {trailer!r}\n")
+                self.git("add", "-A")
+                self.git("commit", "-q", "--cleanup=verbatim", "-m", "tidy\n\n" + trailer + "\n")
+                done = self.check("--since", base)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("outside the lane of 'lead' in commit", done.stdout)
+
+    def test_positive_control_a_repository_recorded_inside_the_harness(self):
+        head = self.git("rev-parse", "HEAD").strip()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{head},harness/board/checks/sub")
+        self.git("commit", "-q", "-m", "add a check", "-m", "Role: verifier")
+        done = self.since()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("harness/board/checks/sub: a repository inside the harness", done.stdout)
+        done = self.check("--role", "verifier")
+        self.assertIn("harness/board/checks/sub: a repository inside the harness", done.stdout)
+
+    def test_a_file_that_grows_without_a_final_newline_or_is_not_text(self):
+        log = self.path("board/bets/b1/log.md")
+        log.write_text(log.read_text().rstrip("\n"))
+        watch = self.path("board/metrics/watch.jsonl")
+        watch.write_bytes(b"\x00\x01 first\n")
+        base = self.commit("no final newline")
+        with open(log, "a") as handle:
+            handle.write("\n\n## two\n\nDid: y\n")
+        self.assertFalse(self.outside("lead"))
+        self.commit("session", "lead")
+        with open(watch, "ab") as handle:
+            handle.write(b"\x00\x02 second\n")
+        self.assertFalse(self.outside("literature-watch"))
+        self.commit("watch", "literature-watch")
+        done = self.check("--since", base)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        watch.write_bytes(b"\x00\x02 second\n")
+        self.assertTrue(self.outside("literature-watch", "watch.jsonl"))
+
+    def test_positive_control_a_link_in_place_of_a_file_that_may_only_grow(self):
+        log = self.path("board/bets/b1/log.md")
+        log.write_text("x")
+        base = self.commit("a one-line log")
+        log.unlink()
+        os.symlink("x", log)
+        self.assertTrue(self.outside("lead", "log.md"))
+        self.commit("link", "lead")
+        done = self.check("--since", base)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("log.md: this file may only grow", done.stdout)
 
     def test_grow_only_holds_in_history(self):
         log = self.path("board/bets/b1/log.md")
