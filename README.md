@@ -13,7 +13,8 @@ the role prompts, the rules that decide when work may go on, the guard
 tools, notifications to the human, a status page, and a runner that starts
 the roles that are due through whichever agent command-line tools you
 name. The runner has started two real sessions in a throwaway project and
-nothing longer. See [docs/design.md](docs/design.md).
+nothing longer. See [docs/design.md](docs/design.md), and
+[docs/flow.md](docs/flow.md) for how it runs over time, in diagrams.
 
 ## The idea
 
@@ -56,6 +57,7 @@ says so. More roles do not fix these. Three mechanisms do.
 | `tools/install.py` | Copies the harness into a project, records which model holds each role and how the human is reached, and can compare an install with this checkout. |
 | `tools/models.py` | Shows, checks and changes that election of models. |
 | `tests/` | Tests for the tools. Most include a case that must fail. |
+| `docs/flow.md` | Diagrams of how it runs over time, from install onward: the whole course, one pass of the runner, the life of a bet, how the roles hand work to each other, and a role as the runner sees it. |
 | `docs/design.md` | Why it is built this way, what it does not do, and what comes next. |
 
 ## The roles
