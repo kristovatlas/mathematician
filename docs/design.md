@@ -23,7 +23,7 @@ one mechanism here that answers it.
 | A cheap model is asked whether new outside work matters, and says no. | Noticing and judging are separate roles. A cheap model lists what is new; the strongest mathematical model decides whether it bears on the problem. |
 | More agents are started than the machine can run. | The resource manager sets a limit from measured load. |
 | Status reports go stale and disagree. | One board. The briefer reports only what is on it. |
-| Errors survive because the author checked the work. | A separate verifier, on a different model where possible. |
+| Errors survive because the author checked the work. | A separate verifier, on a model of a different family where possible. |
 | The same failed idea is tried again. | The retired ideas, read before any new attempt, each with what would bring it back. |
 
 ## Principles
@@ -40,8 +40,11 @@ on. The verifier decides what is true. No role grades itself.
 
 **The human chooses who holds each role.** The election of models is made
 at install and kept in a file no role may write. The roles that check the
-lead should run on a different model from the lead, because two runs of
-one model tend to share their mistakes. When a better model appears, the
+lead should run on a model of a different family from the lead's, because
+two runs of one model, and two models of one family, tend to share their
+mistakes. That matters most for the verifier, which also has to be strong
+enough at the mathematics to find a real flaw. A script can warn about
+the family, from the model's name; it cannot judge the strength. When a better model appears, the
 human changes one line; nothing else in the harness refers to a model.
 
 **A script where a script will do.** Whether a bet is open, which role is

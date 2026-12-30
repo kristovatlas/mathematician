@@ -235,7 +235,7 @@ class PageTest(Base):
         self.assertIn("**board/runner.json cannot be read.**", self.page())
         (self.board / "runner.json").unlink()                  # an install from before the runner
         self.assertIn("No runner is set up here: roles are started by hand.", self.page())
-        self.assertIn("| lead | Big Model 6.3 | - | fresh | - | hand |", self.page())
+        self.assertIn("| lead | Big Model 6.3 | big | - | fresh | - | hand |", self.page())
 
     def test_a_run_on_record_dated_in_the_future_does_not_make_a_role_look_done(self):
         (self.board / "metrics" / "runs.jsonl").write_text(json.dumps(

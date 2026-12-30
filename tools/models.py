@@ -5,16 +5,16 @@
     models.py check [--harness DIR]
     models.py get ROLE [--profile NAME] [--harness DIR]
     models.py set [--default-model M] [--model ROLE=M ...] [--effort ROLE=E ...]
-                  [--command ROLE=LAUNCHER ...] [--harness DIR]
+                  [--command ROLE=LAUNCHER ...] [--family ROLE=NAME ...] [--harness DIR]
 
 The human elects a model for every role when the harness is installed, and
 the choice is recorded in board/models.json. No role may change that file.
 
     {
-      "default": {"model": "model-b", "session": "fresh"},
+      "default": {"model": "checker-model", "session": "fresh"},
       "roles": {
         "lead": {
-          "model": "model-a",
+          "model": "lead-model",
           "effort": "high",
           "profiles": {
             "deep": {"effort": "highest"},
@@ -34,6 +34,11 @@ declined a task.
 Fields:
     model     the name of the model the human chose for the role; when a
               runner starts the role, the name its tool knows the model by
+    family    the family of models it belongs to, in any words, such as the
+              name of its maker. Only needed when the guess is wrong: left
+              out, the family is taken to be the first word of the model's
+              name. A family given for one model does not pass on to an
+              entry that names another model
     command   the launcher that starts it: a name defined in
               board/runner.json (see run.py). A role without one is not
               started by the runner and stays for the human to start
@@ -44,12 +49,16 @@ Fields:
     note      anything else the person starting the role should know
 
 "check" exits 1 when a role has no model or the file has a mistake. It
-warns when a role that checks the lead runs on the same model as the lead.
+warns when a role that checks the lead runs on the same model as the lead,
+or on a model that appears to be of the same family: two models of one
+family tend to share their mistakes, and the verifier above all should not
+share the lead's.
 
 Standard library only.
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -57,7 +66,7 @@ sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 
-FIELDS = ("model", "command", "effort", "session", "note")
+FIELDS = ("model", "family", "command", "effort", "session", "note")
 SESSIONS = ("fresh", "persistent")
 CHECKERS = ("verifier", "drift-check", "direction-review", "obstruction-finder")
 
@@ -99,14 +108,29 @@ def resolve(data, role, profile=None):
     entry, then the named profile."""
     entry = filled(data.get("default", {}))
     own = data.get("roles", {}).get(role, {})
-    entry.update(filled(own))
+    layers = [filled(own)]
     if profile is not None:
         profiles = own.get("profiles", {})
         if profile not in profiles:
             raise KeyError(f"role '{role}' has no profile '{profile}'")
-        entry.update(filled(profiles[profile]))
+        layers.append(filled(profiles[profile]))
+    for layer in layers:
+        if "model" in layer:
+            entry.pop("family", None)   # a family belongs to the model it was given for, not to the next one
+        entry.update(layer)             # which brings the layer's own family with it, if it gives one
     entry.setdefault("session", "fresh")
     return entry
+
+
+def family(entry):
+    """The family of the model in a resolved entry, for telling whether two
+    roles would share their mistakes: the one the human gave, or else the
+    first word of the model's name. "" when there is no model."""
+    given = str(entry.get("family", "")).strip().lower()
+    if given:
+        return given
+    found = re.search(r"[a-z]+", str(entry.get("model", "")).lower())
+    return found.group(0) if found else ""
 
 
 def problems(data, roles):
@@ -152,10 +176,19 @@ def problems(data, roles):
         if same:
             warnings.append("these roles check the lead and run on the same model as the lead: "
                             + ", ".join(same) + ". Errors the two share will not be caught.")
+        kin = family(resolve(data, "lead"))
+        alike = [role for role in CHECKERS if role in roles and role not in same and name(role)
+                 and kin and family(resolve(data, role)) == kin]
+        if alike:
+            warnings.append(f"these roles check the lead and appear to run on a model of the same family as the "
+                            f"lead's ('{kin}'): " + ", ".join(alike) + ". Models of one family tend to share "
+                            "their mistakes; a checker from another family is recommended, for the verifier "
+                            "above all. If the family was guessed wrongly from a model's name, give the entry "
+                            "a \"family\".")
     return errors, warnings
 
 
-def assign(data, roles, default_model=None, models=(), efforts=(), commands=()):
+def assign(data, roles, default_model=None, models=(), efforts=(), commands=(), families=()):
     """Apply choices given on a command line. Returns the changed election."""
     data.setdefault("default", {})
     data.setdefault("roles", {})
@@ -163,7 +196,7 @@ def assign(data, roles, default_model=None, models=(), efforts=(), commands=()):
         if not default_model.strip() or "\n" in default_model:
             raise SystemExit("the default model needs a name, on one line")
         data["default"]["model"] = default_model.strip()
-    for field, pairs in (("model", models), ("effort", efforts), ("command", commands)):
+    for field, pairs in (("model", models), ("effort", efforts), ("command", commands), ("family", families)):
         for pair in pairs:
             role, sep, value = pair.partition("=")
             if not sep or not value.strip() or "\n" in value:
@@ -175,13 +208,14 @@ def assign(data, roles, default_model=None, models=(), efforts=(), commands=()):
 
 
 def rows(data, roles):
-    """A header and one row per role: role, model, effort, session,
-    profiles, and the launcher a runner starts it with."""
-    out = [("role", "model", "effort", "session", "profiles", "started by")]
+    """A header and one row per role: role, model, the family the model is
+    taken to belong to, effort, session, profiles, and the launcher a
+    runner starts it with."""
+    out = [("role", "model", "family", "effort", "session", "profiles", "started by")]
     for role in roles:
         entry = resolve(data, role)
         profiles = sorted(data.get("roles", {}).get(role, {}).get("profiles", {}))
-        out.append((role, entry.get("model") or "(none)", entry.get("effort") or "-",
+        out.append((role, entry.get("model") or "(none)", family(entry) or "-", entry.get("effort") or "-",
                     entry["session"], ", ".join(profiles) or "-", entry.get("command") or "hand"))
     return out
 
@@ -224,6 +258,9 @@ def main(argv=None):
             part.add_argument("--model", action="append", default=[], metavar="ROLE=MODEL")
             part.add_argument("--effort", action="append", default=[], metavar="ROLE=EFFORT")
             part.add_argument("--command", action="append", default=[], metavar="ROLE=LAUNCHER")
+            part.add_argument("--family", action="append", default=[], metavar="ROLE=NAME",
+                              help="the family a role's model belongs to, when the first word of its name is "
+                                   "not it")
     args = parser.parse_args(argv)
     harness = harness_dir(args.harness)
     if args.action == "get":
@@ -237,7 +274,7 @@ def main(argv=None):
         return 0
     if args.action == "set":
         data, roles = load(harness)
-        save(harness, assign(data, roles, args.default_model, args.model, args.effort, args.command))
+        save(harness, assign(data, roles, args.default_model, args.model, args.effort, args.command, args.family))
     status = report(harness)
     return 0 if args.action == "show" else status
 

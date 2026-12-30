@@ -119,8 +119,10 @@ class ElectionAtInstallTest(unittest.TestCase):
 
 class ProblemsTest(unittest.TestCase):
     def good(self):
-        return {"default": {"model": "model-b", "session": "fresh"},
-                "roles": {"lead": {"model": "model-a", "profiles": {"standing": {"session": "persistent"}}}}}
+        # the two names begin with the same word, so each is told its family
+        return {"default": {"model": "model-b", "family": "b", "session": "fresh"},
+                "roles": {"lead": {"model": "model-a", "family": "a",
+                                   "profiles": {"standing": {"session": "persistent"}}}}}
 
     def test_good_election_is_clean(self):
         self.assertEqual(models.problems(self.good(), ROLES), ([], []))
@@ -168,6 +170,116 @@ class ProblemsTest(unittest.TestCase):
         for role in permissions:
             self.assertIsNotNone(check_writes.judge("board/models.json", permissions[role], "",
                                                     lambda path: True, lambda path: [(b"", b"x\n")]), role)
+
+
+
+class FamilyTest(unittest.TestCase):
+    """A role that checks the lead should not be of the lead's family."""
+
+    def election(self, lead, checker, **more):
+        data = {"default": {"model": checker}, "roles": {"lead": {"model": lead}}}
+        data.update(more)
+        return data
+
+    def warned(self, data):
+        errors, warnings = models.problems(data, ROLES)
+        self.assertEqual(errors, [])
+        return [line for line in warnings if "same family" in line]
+
+    def test_positive_control_a_verifier_of_the_lead_s_family_is_warned_about(self):
+        for lead, checker, kin in (("GPT 6.3 Astra", "GPT 6.3 Astra mini", "gpt"),
+                                   ("gpt-6.3-astra", "GPT 5", "gpt"),
+                                   ("claude-opus-5-6", "claude-fable-5-2", "claude"),
+                                   ("Claude Opus 5.6", "claude-fable-5-2", "claude")):
+            with self.subTest(lead=lead, checker=checker):
+                (line,) = self.warned(self.election(lead, checker))
+                self.assertIn(f"('{kin}')", line)
+                self.assertIn("verifier", line)
+                self.assertIn("for the verifier above all", line)
+                self.assertNotIn("same model", line)
+
+    def test_a_checker_of_another_family_is_not_warned_about(self):
+        for lead, checker in (("GPT 6.3 Astra", "Claude Fable 5.2"), ("gpt-6.3-astra", "claude-fable-5-2"),
+                              ("Claude Fable 5.2", "GPT 6.3 Astra")):
+            with self.subTest(lead=lead, checker=checker):
+                self.assertEqual(self.warned(self.election(lead, checker)), [])
+
+    def test_the_same_model_is_reported_once_and_not_as_a_family_too(self):
+        errors, warnings = models.problems(self.election("GPT 6.3 Astra", "gpt 6.3 astra"), ROLES)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("same model", warnings[0])
+
+    def test_only_the_roles_that_check_the_lead_are_named(self):
+        data = self.election("GPT 6.3 Astra", "Claude Fable 5.2")
+        data["roles"]["briefer"] = {"model": "GPT 5"}           # of the lead's family, and checks nothing
+        self.assertEqual(self.warned(data), [])
+        data["roles"]["drift-check"] = {"model": "GPT 5"}
+        (line,) = self.warned(data)
+        self.assertIn("drift-check", line)
+        self.assertNotIn("briefer", line)
+        self.assertNotIn("verifier,", line)
+
+    def test_positive_control_a_family_that_is_given_wins_over_the_guess(self):
+        data = self.election("us.maker-one.big", "us.maker-two.sharp")
+        (line,) = self.warned(data)                             # guessed from the first word, wrongly
+        self.assertIn("('us')", line)
+        self.assertIn('give the entry a "family"', line)
+        data["default"]["family"] = "Maker Two"
+        data["roles"]["lead"]["family"] = "maker one"
+        self.assertEqual(self.warned(data), [])
+        data["roles"]["lead"]["family"] = " MAKER TWO "         # and the other way: two names, one family
+        (line,) = self.warned(data)
+        self.assertIn("('maker two')", line)
+
+    def test_positive_control_a_family_does_not_pass_on_to_an_entry_that_names_another_model(self):
+        data = {"default": {"model": "claude-fable-5-2", "family": "anthropic"},
+                "roles": {"lead": {"model": "gpt-6.3-astra",
+                                   "profiles": {"other": {"model": "claude-opus-5-6"},
+                                                "same": {"effort": "high"},
+                                                "said": {"model": "x-1", "family": "anthropic"}}}}}
+        self.assertNotIn("family", models.resolve(data, "lead"))
+        self.assertEqual(models.family(models.resolve(data, "lead")), "gpt")
+        self.assertEqual(models.family(models.resolve(data, "verifier")), "anthropic")
+        self.assertEqual(self.warned(data), [])
+        self.assertEqual(models.family(models.resolve(data, "lead", "other")), "claude")
+        self.assertEqual(models.family(models.resolve(data, "lead", "same")), "gpt")
+        self.assertEqual(models.family(models.resolve(data, "lead", "said")), "anthropic")
+        # a role that takes the default's model takes its family with it, and may give its own
+        data["roles"]["verifier"] = {"effort": "high"}
+        self.assertEqual(models.family(models.resolve(data, "verifier")), "anthropic")
+        data["roles"]["verifier"] = {"family": "other"}
+        self.assertEqual(models.family(models.resolve(data, "verifier")), "other")
+
+    def test_a_name_with_no_letters_has_no_family_and_is_not_compared(self):
+        self.assertEqual(models.family({"model": "4.5"}), "")
+        self.assertEqual(models.family({}), "")
+        self.assertEqual(self.warned(self.election("4.5", "4.6")), [])
+
+    def test_the_table_shows_the_family_that_is_compared(self):
+        data = self.election("GPT 6.3 Astra", "Claude Fable 5.2")
+        data["roles"]["verifier"] = {"family": "anthropic"}
+        rows = models.rows(data, ROLES)
+        self.assertEqual(rows[0][:3], ("role", "model", "family"))
+        by_role = {row[0]: row for row in rows[1:]}
+        self.assertEqual(by_role["lead"][1:3], ("GPT 6.3 Astra", "gpt"))
+        self.assertEqual(by_role["verifier"][1:3], ("Claude Fable 5.2", "anthropic"))
+        self.assertEqual(by_role["briefer"][1:3], ("Claude Fable 5.2", "claude"))
+
+    def test_positive_control_set_records_a_family_and_the_warning_goes(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dest = Path(tmp.name) / "project" / "harness"
+        done = run_install(dest, "--default-model", "us.maker-two.sharp", "--model", "lead=us.maker-one.big")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("same family", done.stdout)               # the installer says it too
+        done = run_models(dest, "set", "--family", "lead=maker one")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("same family", done.stdout)
+        self.assertEqual(json.loads((dest / "board" / "models.json").read_text())["roles"]["lead"]["family"],
+                         "maker one")
+        done = run_models(dest, "set", "--family", "nobody=x")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("'nobody' is not a role", done.stderr)
 
 
 if __name__ == "__main__":
