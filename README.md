@@ -116,6 +116,12 @@ reach the human has been chosen. It refuses a destination where it would
 replace a `tools/` or `roles/` directory that it did not put there. Commit
 the result in the project.
 
+The directory needs to be one of its own because the install writes
+`roles/`, `tools/`, `board/` and a record called `SOURCE.json` straight
+into it. The record names this harness and lists every file the install
+put in `roles/` and `tools/`. A file of that name written by anything else
+stops the install before it changes a thing.
+
 ### Models
 
 In the example `model-a` does the mathematics and `model-b` holds every
@@ -188,8 +194,9 @@ and lists commits that changed the harness without naming a role.
 2. Add your scratch volume and the directories that hold jobs to
    `harness/board/guard.json`. As installed it watches only the project's
    own disk and repository.
-3. Write the first bet: copy `harness/board/bets/TEMPLATE/` and fill in the
-   card. Name it in `DIRECTION.md`. Sign it when you agree with it:
+3. Write the first bet: copy all of `harness/board/bets/TEMPLATE/` and
+   fill in the card. Name it in `DIRECTION.md`. Sign it when you agree
+   with it:
 
        python3 harness/tools/bets.py sign b1 --by "Your Name"
 
@@ -201,7 +208,11 @@ and lists commits that changed the harness without naming a role.
 ### Updating, and checking an install
 
 To update, run `install.py` again. It replaces `roles/` and `tools/` and
-never touches a file that exists under `board/`.
+never touches a file that exists under `board/`. It replaces only what an
+install put there: if those two directories hold a file that its record
+does not name, it stops and names the file. If an installed prompt or tool
+was changed since, it stops as well, until you run it with
+`--replace-changed`.
 
     python3 tools/install.py --verify /path/to/project/harness
 
@@ -225,8 +236,16 @@ role's judgment. The harness keeps the two apart.
   and the end date has not passed; no drift check since the last
   direction review said STOP, and fewer than two of the last five said
   DRIFT; fewer than two sessions have been logged since the last drift
-  check; and the card, the log and the record of checks can be read as
-  plain text. The limits are in `board/gates.json`.
+  check; and the card, the log and the record of checks are all there
+  and can be read as plain text. The limits are in `board/gates.json`.
+- *What a verdict covers* (`bets.py mark`, `verdict`, `review`). A
+  checking role takes a mark before it reads a bet: the sessions logged,
+  the lines in the record of checks, and the commit. Its verdict is
+  recorded against that mark, so a session logged while the check was
+  being made still waits for one, and a review cannot answer a STOP that
+  was recorded after the review began to read. The commands add one line
+  at the end of the record and refuse if the record is missing or cannot
+  be read.
 - *Which roles are due* (`status.py queue`), from the bets, the notes in
   the inbox, each role's timetable and the commits that name it.
 - *Whether a role wrote outside its files* (`check_writes.py`). It reads
@@ -234,10 +253,19 @@ role's judgment. The harness keeps the two apart.
   byte, with the last commit, without asking git which files changed.
   Every role's commit message ends with a line `Role: <name>`, and the
   check holds each commit, merges included, against that role's row in
-  `roles/permissions.json`. It lists commits that touch the harness and
-  name no role. Logs, the ledger
-  and the retired ideas may only grow. No role may change the prompts, the
-  tools, the settings you chose, or a request to you that is still open.
+  `roles/permissions.json`: the table in force on that commit's own line
+  of history. It lists commits that touch the harness and name no role.
+  Logs, the ledger and the retired ideas may only grow. A bet's record of
+  checks may only have lines added at its end, and each checking role
+  only lines of its own kind. No role may change the prompts, the tools,
+  the settings you chose, or a request to you that is still open, or put
+  a link where a file belongs.
+- *Whose a change is* (`check_writes.py --begin`). Each role records, at
+  the start of a run, which files already differ from the last commit.
+  The check at the end of the run reports those as not that run's, and
+  the roles are told never to undo a change they did not make. The same
+  check reports uncommitted work that was put back or removed during the
+  run.
 - *The state of the machine* (`guard.py`): disk space and file slots,
   memory, load, jobs that failed, were lost or went quiet, processes whose
   output nobody can read, and work in a repository that is not committed
@@ -273,6 +301,14 @@ of this. The main ones:
   files outside the harness it relies on `git status`, which does not show
   ignored files. A checkout that converts line endings shows every file as
   changed.
+- **Two sessions in one directory cannot be told apart.** When two roles
+  work in the same working tree at the same time, the check at the end of
+  a run lists the other session's new changes too. The roles are told to
+  leave alone what they did not change; nothing enforces it. A working
+  tree for each session avoids the question. The record a role makes at
+  the start of its run is its own word: made late, it hides the role's
+  earlier changes from that check, though not from the check of the
+  commits.
 - **Sessions are counted from the log.** A session that writes no log
   entry is not counted against the budget. The drift check is asked to
   notice; no script does.

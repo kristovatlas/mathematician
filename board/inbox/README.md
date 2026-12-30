@@ -7,7 +7,7 @@ note waits.
 
 | File name | From | For | Meaning |
 |---|---|---|---|
-| `ALERT-<date>-<topic>.md` | anyone | the human | Needs the human. Only the human closes it, with `tools/notify.py close`. |
+| `ALERT-<date>-<topic>.md` | anyone | the human | Needs the human. Only the human closes it, with `python3 ./tools/notify.py close`. |
 | `verify-<date>-<topic>.md` | lead, or any role with a claim | verifier | A result submitted for verification |
 | `verdict-<date>-<topic>.md` | verifier | lead | The answer to a `verify-` request |
 | `proposal-<date>-<topic>.md` | lead | direction review | A side quest that needs a decision |

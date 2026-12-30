@@ -159,7 +159,7 @@ class ProblemsTest(unittest.TestCase):
         permissions = json.loads((ROOT / "roles" / "permissions.json").read_text())
         for role in permissions:
             self.assertIsNotNone(check_writes.judge("board/models.json", permissions[role], "",
-                                                    lambda path: True, lambda path: True), role)
+                                                    lambda path: True, lambda path: [(b"", b"x\n")]), role)
 
 
 if __name__ == "__main__":

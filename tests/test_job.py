@@ -45,6 +45,24 @@ class JobTest(unittest.TestCase):
         (entry,) = job.list_jobs(self.jobs)
         return entry
 
+    def test_positive_control_a_very_large_log_does_not_cost_the_result(self):
+        import resource
+        limit = 96 * 1024 * 1024
+
+        def little_memory():
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+        args = JOB + ["run", "--dir", str(self.jobs), "--name", "t", "--expect", "x", "--limit-hours", "1", "--",
+                      sys.executable, "-c",
+                      "import os, sys; os.ftruncate(1, 256 * 1024 * 1024); os.lseek(1, 0, 2); "
+                      "sys.stdout.write('the last line\\n'); sys.exit(3)"]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=120, preexec_fn=little_memory)
+        self.assertNotIn("MemoryError", done.stderr)
+        self.assertEqual(done.returncode, 3, done.stderr[-300:])            # the command's own exit status
+        self.assertIn("the last line", done.stdout)
+        self.assertLess(len(done.stdout), 5000)
+        self.assertEqual(self.only()["exit"], 3)
+
     def test_foreground_records_output_and_exit(self):
         done = run(self.jobs, sys.executable, "-c", "print('hello'); import sys; print('err', file=sys.stderr)")
         self.assertEqual(done.returncode, 0, done.stderr)

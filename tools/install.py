@@ -3,16 +3,24 @@
 
     install.py DEST [--default-model M] [--model ROLE=M ...] [--effort ROLE=E ...]
                     [--notify ntfy|command|file|none] [--notify-to VALUE]
+                    [--replace-changed]
     install.py --verify DEST
 
 Installing copies roles/ and tools/ into DEST, replacing what a previous
 install put there, and creates DEST/board/ from the templates. A file that
 already exists under DEST/board/ is left as it is, with two exceptions
 named below: the board belongs to the project. A template that is missing
-is put back. DEST/SOURCE.json records which commit of the harness was
-installed. Nothing is changed if anything about DEST looks wrong: a roles/
-or tools/ directory that no install put there, a link, or a settings file
-that cannot be read.
+is put back.
+
+DEST/SOURCE.json records that this harness was installed, from which
+commit, and every file the install put in roles/ and tools/ with a
+fingerprint of its content. An update replaces those two directories only
+if that record is there and every file in them is one the record names. A
+file there that no install put there stops the update. So does an
+installed file that was changed since, unless --replace-changed is given.
+Nothing at all is changed if anything about DEST looks wrong: a file of
+that name that is not this harness's record, a roles/ or tools/ directory
+that no install put there, a link, or a settings file that cannot be read.
 
 Installing includes electing a model for every role. Give the choices here
 or write them in DEST/board/models.json (see models.py for the format).
@@ -37,6 +45,7 @@ This script reads its own checkout only; it never pulls or pushes.
 Standard library only.
 """
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -57,6 +66,7 @@ import notify  # noqa: E402
 SOURCE = Path(__file__).resolve().parent.parent
 SKIP = shutil.ignore_patterns("__pycache__", "*.pyc")
 COPIED = ("roles", "tools")
+NAME, FORMAT = "mathematician", 2    # what an install record says it is, and the version of its layout
 
 
 def source_commit():
@@ -74,6 +84,15 @@ def source_files(name):
             if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
 
 
+def fingerprint(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def incoming():
+    """{path: fingerprint} of every file an install puts in roles/ and tools/."""
+    return {path: fingerprint(full) for name in COPIED for path, full in source_files(name).items()}
+
+
 def install_record(dest):
     """What DEST/SOURCE.json records, if an install of this harness wrote it; else None."""
     path = Path(dest) / "SOURCE.json"
@@ -83,9 +102,59 @@ def install_record(dest):
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if isinstance(record, dict) and isinstance(record.get("commit"), str) and isinstance(record.get("installed"), str):
+    if (isinstance(record, dict) and record.get("harness") == NAME and isinstance(record.get("format"), int)
+            and not isinstance(record.get("format"), bool)
+            and isinstance(record.get("commit"), str) and isinstance(record.get("installed"), str)
+            and isinstance(record.get("files"), dict)
+            and all(isinstance(value, str) for value in record["files"].values())):
         return record
     return None
+
+
+def earlier_files(record):
+    """{path: set of fingerprints} of everything the record says an install put there, now or before."""
+    known = {path: {value} for path, value in record["files"].items()}
+    replacing = record.get("replacing")
+    for path, values in replacing.items() if isinstance(replacing, dict) else []:
+        known.setdefault(path, set()).update(v for v in values if isinstance(v, str)
+                                             ) if isinstance(values, list) else None
+    return known
+
+
+def not_ours(dest, record):
+    """What stands in the way of replacing DEST/roles and DEST/tools:
+    (entries that no install put there, installed files changed since)."""
+    known, fresh = earlier_files(record), incoming()
+    strangers, changed = [], []
+
+    def stop(exc):
+        raise SystemExit(f"{exc.filename} cannot be read ({exc.strerror}); nothing was changed")
+
+    for name in COPIED:
+        for folder, staging in ((dest / name, False), (dest / f"{name}.new", True)):
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            for root, dirs, files in os.walk(folder, onerror=stop):
+                dirs[:] = [entry for entry in dirs if entry != "__pycache__"]
+                inside = Path(name, *Path(root).relative_to(folder).parts)
+                for entry in dirs:
+                    if os.path.islink(os.path.join(root, entry)):
+                        strangers.append((Path(root, entry).relative_to(dest)).as_posix())
+                for entry in files:
+                    path, full = (inside / entry).as_posix(), Path(root, entry)
+                    shown = full.relative_to(dest).as_posix()
+                    if entry.endswith(".pyc"):
+                        continue
+                    if path not in known or full.is_symlink() or not full.is_file():
+                        strangers.append(shown)
+                    elif not staging:   # a copy that was cut short may hold half a file
+                        try:
+                            now = fingerprint(full)
+                        except OSError as exc:
+                            raise SystemExit(f"{full} cannot be read ({exc.strerror}); nothing was changed")
+                        if now not in known[path] and now != fresh.get(path):
+                            changed.append(shown)
+    return sorted(strangers), sorted(changed)
 
 
 def require_checkout():
@@ -97,7 +166,7 @@ def require_checkout():
                          f"belongs to that project. Run install.py from a checkout.")
 
 
-def preflight(dest):
+def preflight(dest, replace_changed=False):
     """Refuse, before anything is changed, a DEST that the install could
     damage or be misled by."""
     require_checkout()
@@ -109,8 +178,9 @@ def preflight(dest):
     marker = dest / "SOURCE.json"
     record = install_record(dest)
     if record is None and (marker.exists() or marker.is_symlink()):
-        raise SystemExit(f"{marker} exists and is not the record of an install of this harness. Installing would "
-                         f"overwrite it. Install into a directory of its own, for example {dest / 'harness'}. "
+        raise SystemExit(f"{marker} exists and is not the record of an install of this harness (or was written "
+                         f"by a version of it that kept no list of its files). Installing would overwrite it. "
+                         f"Install into a directory of its own, for example {dest / 'harness'}. "
                          f"Nothing was changed.")
     for name in COPIED + ("board",):
         path = dest / name
@@ -127,14 +197,29 @@ def preflight(dest):
             if not ours:
                 raise SystemExit(f"{staging} exists and the install uses that name while it copies. Move it away "
                                  f"first. Nothing was changed.")
+    if record is not None:
+        strangers, changed = not_ours(dest, record)
+        if strangers:
+            raise SystemExit(f"{dest}: the install replaces roles/ and tools/, and these are in them without any "
+                             f"install of this harness having put them there: {', '.join(strangers[:10])}"
+                             f"{' and more' if len(strangers) > 10 else ''}. Move them out first. "
+                             f"Nothing was changed.")
+        if changed and not replace_changed:
+            raise SystemExit(f"{dest}: these installed files were changed after they were installed, and the "
+                             f"install would replace them: {', '.join(changed[:10])}"
+                             f"{' and more' if len(changed) > 10 else ''}. Keep a copy of what you changed, then "
+                             f"run again with --replace-changed. Nothing was changed.")
     for template in sorted((SOURCE / "board").rglob("*")):
         target = dest / "board" / template.relative_to(SOURCE / "board")
         if target.is_symlink() or (target.exists() and target.is_dir() != template.is_dir()):
             raise SystemExit(f"{target} is a link, or a file where a directory belongs (or the reverse); "
                              f"nothing was changed")
     if (dest / "board").is_dir():
-        if (dest / "roles" / "permissions.json").is_file():
-            models.load(dest)
+        # against the roles that are about to be installed: DEST may hold no table of its own yet
+        try:
+            models.load(dest, roles_from=SOURCE)
+        except SystemExit as exc:
+            raise SystemExit(f"{exc}; nothing was changed")
         try:
             notify.load(dest)
         except notify.NotifyError as exc:
@@ -158,15 +243,19 @@ def writable(path):
         widen(path, False)
 
 
-def install(dest):
+def install(dest, replace_changed=False):
     dest = Path(dest)
-    preflight(dest)
+    preflight(dest, replace_changed)
+    previous = install_record(dest)
     dest.mkdir(parents=True, exist_ok=True)
     commit, dirty = source_commit()
-    record = {"commit": commit, "uncommitted_changes": dirty,
-              "installed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    # written first, so that an install that was cut short can be run again and is seen as unfinished
-    (dest / "SOURCE.json").write_text(json.dumps(dict(record, incomplete=True), indent=2) + "\n", encoding="utf-8")
+    record = {"harness": NAME, "format": FORMAT, "commit": commit, "uncommitted_changes": dirty,
+              "installed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "files": incoming()}
+    # Written first, so that an install that was cut short is seen as unfinished and can be run again.
+    # Until it finishes, the record also names what the install before it put there.
+    replacing = {path: sorted(values) for path, values in sorted(earlier_files(previous).items())} if previous else {}
+    (dest / "SOURCE.json").write_text(json.dumps(dict(record, incomplete=True, replacing=replacing), indent=2)
+                                      + "\n", encoding="utf-8")
     for name in COPIED:
         fresh = dest / f"{name}.new"
         if fresh.exists():
@@ -276,17 +365,19 @@ def main(argv=None):
     parser.add_argument("--notify", choices=notify.METHODS, help="how the human is reached")
     parser.add_argument("--notify-to", metavar="VALUE",
                         help="ntfy: a file holding the topic; command: the command; file: the file")
+    parser.add_argument("--replace-changed", action="store_true",
+                        help="replace installed roles and tools even where they were changed after the install")
     args = parser.parse_args(argv)
     chosen = (args.default_model, args.model, args.effort)
     if args.verify:
-        if any(chosen) or args.notify or args.notify_to:
+        if any(chosen) or args.notify or args.notify_to or args.replace_changed:
             parser.error("--verify takes only DEST")
         return cmd_verify(args.dest)
     require_checkout()
     _, source_roles = models.load(SOURCE)
     models.assign({}, source_roles, *chosen)          # refuse a wrong choice before copying anything
     notify.configure({}, args.notify, args.notify_to, to_flag="--notify-to")
-    created, kept, commit, dirty = install(args.dest)
+    created, kept, commit, dirty = install(args.dest, replace_changed=args.replace_changed)
     print(f"roles and tools replaced; board: {created} files created, {kept} existing files kept")
     print(f"installed from commit {commit}" + (" with uncommitted changes" if dirty else ""))
     harness = Path(args.dest).resolve()

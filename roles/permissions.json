@@ -24,21 +24,33 @@
       "resources-",
       "harness-"
     ],
+    "line_starts": {
+      "board/bets/*/checks.md": [
+        "Review "
+      ]
+    },
     "project_files": false,
     "write": [
       "board/DIRECTION.md",
       "board/OBLIGATIONS.md",
       "board/bets/*/card.md",
       "add:board/bets/*/log.md",
-      "board/bets/*/checks.md",
+      "append:board/bets/*/checks.md",
+      "board/bets/*/corrections.md",
       "grow:board/retired/*",
       "add:board/inbox/*"
     ]
   },
   "drift-check": {
+    "line_starts": {
+      "board/bets/*/checks.md": [
+        "Drift check "
+      ]
+    },
     "project_files": false,
     "write": [
-      "grow:board/bets/*/checks.md",
+      "append:board/bets/*/checks.md",
+      "grow:board/bets/*/corrections.md",
       "add:board/inbox/*"
     ]
   },

@@ -439,11 +439,19 @@ def write_log(path, findings):
 
 def tell_human(harness, findings):
     """One message for the alerts: new ones at once, lasting ones again each
-    reminder period. Never raises: the guard's own result must stand."""
+    reminder period. An alert that has been gone for an hour is forgotten,
+    so that the same trouble coming back is told again. Never raises: the
+    guard's own result must stand."""
     alerts = [f for f in findings if f["level"] == "alert"]
     kinds = sorted({f["check"] for f in alerts})
     keys = sorted({f"guard:{f['check']}:{f.get('id', '')}" + (":critical" if f.get("critical") else "")
                    for f in alerts})
+    if not alerts:                      # nothing to say; let alerts that have gone be forgotten in time
+        try:
+            notify.settle(harness, "guard:")
+        except OSError:
+            pass                        # the record can wait for the next run
+        return
     try:
         contact = notify.load(harness)
         message = "Needs a look: " + ", ".join(kinds) + "."
@@ -488,7 +496,7 @@ def main(argv=None):
     overall, text = report(findings)
     if overall != "ok" or not args.quiet:
         print(text)
-    if overall == "alert" and args.notify:
+    if args.notify:                     # on a run without alerts too, so that one that comes back counts as new
         tell_human(notify.harness_dir(args.harness), findings)
     if overall == "alert" and args.on_alert:
         try:

@@ -3,5 +3,6 @@ metrics/guard.jsonl
 metrics/notify-state.json
 metrics/notifications.jsonl
 metrics/checkin.json
+metrics/session-*.json
 metrics/*.lock
 metrics/*.tmp

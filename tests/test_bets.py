@@ -49,6 +49,7 @@ class Base(unittest.TestCase):
         (folder / "card.md").write_text(CARD.format(id=name, status=status, kind=kind, sessions=sessions,
                                                     until=f"Until: {until}\n" if until else ""))
         (folder / "log.md").write_text(f"# Log for bet {name}\n")
+        (folder / "checks.md").write_text(f"# Checks on bet {name}\n")
         self.log(logged, name)
         return folder
 
@@ -298,7 +299,7 @@ class CardRulesTest(Base):
 
 class DriftTest(Base):
     def verdict(self, text, reason="because of the measure"):
-        return bets.append_event(self.harness, "b1", "Drift check", f"{text}. {reason}", now=self.now)
+        return bets.append_event(self.harness, "b1", "Drift check", f"{text}. {reason}", now=self.now)[0]
 
     def test_positive_control_sessions_without_a_check_close_the_bet(self):
         self.bet(kind="small", sessions="5", logged=1)
@@ -384,8 +385,118 @@ class DriftTest(Base):
         self.assertEqual(line, "Drift check 2030-06-15T12:00Z at none, 2 sessions logged: "
                                "ON TRACK. two lines of reason")
         checks = (self.harness / "board" / "bets" / "b1" / "checks.md").read_text()
-        self.assertTrue(checks.endswith(line + "\n"))
-        self.assertIn("## Standing corrections", checks)
+        self.assertEqual(checks, "# Checks on bet b1\n" + line + "\n")
+
+    def test_positive_control_a_missing_log_or_record_of_checks_closes_the_bet(self):
+        folder = self.bet(kind="small", sessions="1", logged=1)
+        self.assertIn("the budget is spent: 1 of 1 sessions", self.reasons())
+        (folder / "log.md").unlink()                       # would read as no sessions at all
+        self.assertFalse(self.state()["open"])
+        self.assertIn("log.md is missing", self.reasons())
+        folder = self.bet(kind="small", sessions="5", logged=1)
+        self.verdict("STOP", "the same case again")
+        self.assertFalse(self.state()["open"])
+        (folder / "checks.md").unlink()                    # would read as no STOP at all
+        self.assertFalse(self.state()["open"])
+        self.assertIn("checks.md is missing", self.reasons())
+        self.assertEqual(self.tool("check", "b1").returncode, 1)
+
+    def test_positive_control_a_verdict_is_never_written_over_a_record_that_cannot_be_read(self):
+        folder = self.bet(kind="small", sessions="5", logged=1)
+        self.verdict("STOP", "the same case again")
+        checks = folder / "checks.md"
+        good = checks.read_bytes()
+        mark = self.tool("mark", "b1").stdout.strip()
+        cases = [("not text", good.replace(b"STOP", b"\xffSTOP"), None), ("zero bytes", good + b"\0", None)]
+        if os.geteuid() != 0:
+            cases += [("write only", good, 0o200), ("read only", good, 0o400)]
+        for label, content, mode in cases:
+            with self.subTest(label=label):
+                checks.write_bytes(content)
+                if mode is not None:
+                    checks.chmod(mode)
+                try:
+                    for command in (("verdict", "b1", "on-track", "later"), ("review", "b1", "carry on")):
+                        done = self.tool(*command, "--seen", mark)
+                        self.assertNotEqual(done.returncode, 0, done.stdout)
+                        self.assertIn("Nothing was written", done.stderr)
+                        self.assertNotIn("Traceback", done.stderr)
+                finally:
+                    checks.chmod(0o644)
+                self.assertEqual(checks.read_bytes(), content)
+                self.assertFalse(self.state()["open"])
+        checks.unlink()
+        done = self.tool("verdict", "b1", "on-track", "later", "--seen", mark)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("is missing", done.stderr)
+        self.assertFalse(checks.exists())                  # and it is not quietly made again, empty
+
+    def test_positive_control_no_verdict_is_added_while_any_file_of_the_bet_cannot_be_read(self):
+        folder = self.bet(kind="small", sessions="5", logged=1)
+        for name in ("card.md", "log.md", "checks.md"):
+            with self.subTest(name=name):
+                good = (folder / name).read_bytes()
+                (folder / name).write_bytes(good + b"\xff\n")
+                before = (folder / "checks.md").read_bytes()
+                for what, text in (("Drift check", "ON TRACK. fine"), ("Review", "carry on")):
+                    with self.assertRaises(SystemExit) as raised:        # with no mark to catch it either
+                        bets.append_event(self.harness, "b1", what, text, now=self.now)
+                    self.assertIn(f"{name} is not UTF-8 text", str(raised.exception))
+                self.assertEqual((folder / "checks.md").read_bytes(), before)
+                (folder / name).write_bytes(good)
+        mark = self.tool("mark", "b1").stdout.strip()
+        (folder / "card.md").write_bytes(b"\xff")
+        done = self.tool("verdict", "b1", "on-track", "fine", "--seen", mark)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("card.md is not UTF-8 text", done.stderr)
+        self.assertNotEqual(self.tool("mark", "b1").returncode, 0)
+
+    def test_positive_control_a_writer_waits_while_another_holds_the_record(self):
+        import fcntl
+        folder = self.bet(kind="small", logged=1)
+        checks = folder / "checks.md"
+        mark = self.tool("mark", "b1").stdout.strip()
+        before = checks.read_bytes()
+        with open(checks, "rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            writer = subprocess.Popen([sys.executable, str(ROOT / "tools" / "bets.py"), "--harness",
+                                       str(self.harness), "verdict", "b1", "stop", "while held", "--seen", mark],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                writer.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            self.assertIsNone(writer.returncode, "the writer did not wait for the record")
+            self.assertEqual(checks.read_bytes(), before)
+            fcntl.flock(held, fcntl.LOCK_UN)
+        out, err = writer.communicate(timeout=60)
+        self.assertEqual(writer.returncode, 0, err)
+        self.assertTrue(checks.read_bytes().endswith(b"STOP. while held\n"))
+
+    def test_a_line_is_added_at_the_end_and_nothing_before_it_is_touched(self):
+        folder = self.bet(kind="small", logged=1)
+        checks = folder / "checks.md"
+        for before in (b"", b"# Checks\n", b"# Checks\n\nwritten by hand, no line end"):
+            checks.write_bytes(before)
+            line = self.verdict("ON TRACK", "fine")
+            after = checks.read_bytes()
+            self.assertTrue(after.startswith(before))
+            self.assertEqual(after[len(before):].lstrip(b"\n"), line.encode() + b"\n")
+
+    def test_positive_control_writers_at_the_same_moment_lose_no_line(self):
+        self.bet(kind="small", logged=1)
+        mark = self.tool("mark", "b1").stdout.strip()
+        script = str(ROOT / "tools" / "bets.py")
+        running = [subprocess.Popen([sys.executable, script, "--harness", str(self.harness), "verdict", "b1",
+                                     "on-track", f"writer {n}", "--seen", mark],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in range(12)]
+        for process in running:
+            out, err = process.communicate(timeout=120)
+            self.assertEqual(process.returncode, 0, err)
+        checks = (self.harness / "board" / "bets" / "b1" / "checks.md").read_text()
+        for n in range(12):
+            self.assertEqual(checks.count(f"ON TRACK. writer {n}\n"), 1)
+        self.assertEqual(len(self.state()["verdicts"]), 12)
 
 
 class CommandTest(Base):
@@ -409,12 +520,29 @@ class CommandTest(Base):
 
     def test_verdict_words(self):
         self.bet(kind="small", logged=1)
+        mark = self.tool("mark", "b1").stdout.strip()
+        self.assertEqual(mark, "s1.c0.none")
         for word in ("on-track", "ON_TRACK", "drift", "Stop"):
-            self.assertEqual(self.tool("verdict", "b1", word, "a reason").returncode, 0, word)
+            self.assertEqual(self.tool("verdict", "b1", word, "a reason", "--seen", mark).returncode, 0, word)
         for word in ("fine", "ok", "continue"):
-            self.assertEqual(self.tool("verdict", "b1", word, "a reason").returncode, 2, word)
-        self.assertNotEqual(self.tool("verdict", "b1", "drift", " ").returncode, 0)
+            self.assertEqual(self.tool("verdict", "b1", word, "a reason", "--seen", mark).returncode, 2, word)
+        self.assertNotEqual(self.tool("verdict", "b1", "drift", " ", "--seen", mark).returncode, 0)
         self.assertEqual(self.state()["verdicts"], ["ON TRACK", "ON TRACK", "DRIFT", "STOP"])
+
+    def test_positive_control_a_verdict_or_review_must_say_what_was_read(self):
+        self.bet(kind="small", logged=1)
+        before = (self.harness / "board" / "bets" / "b1" / "checks.md").read_bytes()
+        self.assertEqual(self.tool("verdict", "b1", "on-track", "fine").returncode, 2)       # no --seen
+        self.assertEqual(self.tool("review", "b1", "carry on").returncode, 2)
+        for mark in ("", "2", "s1", "s1.c0", "s1.c0.", "s1.c0.zzzzzzz", "S1.C0.none", "s1.c0.none extra",
+                     "s2.c0.none", "s1.c1.none", "s1.c0.0123456789ab"):
+            with self.subTest(mark=mark):
+                for command in (("verdict", "b1", "on-track", "fine"), ("review", "b1", "carry on")):
+                    done = self.tool(*command, "--seen", mark)
+                    self.assertNotEqual(done.returncode, 0, done.stdout)
+                    self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual((self.harness / "board" / "bets" / "b1" / "checks.md").read_bytes(), before)
+        self.assertNotEqual(self.tool("mark", "no-such-bet").returncode, 0)
 
     def test_list_names_every_bet(self):
         self.assertEqual(self.tool("list").stdout, "no bets yet\n")
@@ -454,10 +582,69 @@ class SinceTest(Base):
         self.git("commit", "-q", "-m", "session")
         self.assertEqual(self.tool("since", "b1").stdout.strip(), added)
         seen = self.git("rev-parse", "--short=12", "HEAD").strip()
-        self.assertEqual(self.tool("verdict", "b1", "on-track", "fine").returncode, 0)
+        mark = self.tool("mark", "b1").stdout.strip()
+        self.assertEqual(mark, f"s1.c0.{seen}")
+        self.assertEqual(self.tool("verdict", "b1", "on-track", "fine", "--seen", mark).returncode, 0)
         self.assertEqual(self.tool("since", "b1").stdout.strip(), seen)
         self.assertIn(f" at {seen}, 1 sessions logged: ON TRACK. fine",
                       (self.harness / "board" / "bets" / "b1" / "checks.md").read_text())
+
+    def session(self, message="session"):
+        self.log()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "--short=12", "HEAD").strip()
+
+    def start(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        self.bet(kind="small")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "install and card")
+
+    def test_positive_control_a_verdict_covers_only_the_sessions_its_author_read(self):
+        self.start()
+        first = self.session("session one")
+        mark = self.tool("mark", "b1").stdout.strip()           # the drift check begins to read here
+        self.assertEqual(mark, f"s1.c0.{first}")
+        self.session("session two")                             # and the lead goes on meanwhile
+        done = self.tool("verdict", "b1", "on-track", "session one is on the card", "--seen", mark)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f" at {first}, 1 sessions logged: ON TRACK.", done.stdout)
+        self.assertIn("this verdict covers the first 1", done.stdout)
+        current = self.state()
+        self.assertEqual((current["sessions"], current["unchecked"]), (2, 1))
+        self.assertEqual(self.tool("since", "b1").stdout.strip(), first)      # the next check starts where this one read to
+        self.session("session three")
+        self.assertIn("2 sessions have had no drift check", self.reasons())
+
+    def test_positive_control_a_review_does_not_answer_a_stop_it_never_saw(self):
+        self.start()
+        self.session()
+        review_mark = self.tool("mark", "b1").stdout.strip()    # the direction review begins to read here
+        drift_mark = self.tool("mark", "b1").stdout.strip()
+        self.assertEqual(self.tool("verdict", "b1", "stop", "the rule for giving up is met", "--seen",
+                                   drift_mark).returncode, 0)
+        done = self.tool("review", "b1", "continue as planned", "--seen", review_mark)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("answer something you have not read", done.stderr)
+        self.assertIn("the last drift check said STOP", self.reasons())
+        self.assertFalse(self.state()["open"])
+        fresh = self.tool("mark", "b1").stdout.strip()
+        self.assertEqual(self.tool("review", "b1", "continue, with the correction", "--seen", fresh).returncode, 0)
+        self.assertNotIn("STOP", self.reasons())
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_a_mark_must_name_a_commit_of_this_history(self):
+        self.start()
+        self.session()
+        mark = self.tool("mark", "b1").stdout.strip()
+        self.git("checkout", "-q", "--orphan", "elsewhere")
+        self.git("commit", "-q", "-m", "another history")
+        done = self.tool("verdict", "b1", "on-track", "fine", "--seen", mark)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("does not fit this bet as it is now", done.stderr)
 
 
 if __name__ == "__main__":

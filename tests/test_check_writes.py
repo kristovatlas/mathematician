@@ -40,6 +40,7 @@ class Project(unittest.TestCase):
         (bet / "card.md").write_text("card\n")
         (bet / "log.md").write_text("# Log\n\n## one\nDid: x\n")
         (bet / "checks.md").write_text("# Checks\n\n## Verdicts\n\nfirst line\n")
+        (bet / "corrections.md").write_text("# Standing corrections\n\nan old correction\n")
         (self.harness / "board" / "inbox" / "ALERT-old.md").write_text("an open request\n")
         (self.harness / "board" / "inbox" / "verdict-old.md").write_text("for the lead\n")
         (self.harness / "board" / "inbox" / "verify-old.md").write_text("for the verifier\n")
@@ -217,7 +218,222 @@ class LaneTest(Project):
         self.assertFalse(self.outside("drift-check"))
         checks.write_text(checks.read_text().replace("first line", "ON TRACK"))
         self.assertTrue(self.outside("drift-check", "checks.md"))
-        self.assertFalse(self.outside("direction-review"))        # it may remove a standing correction
+        self.assertTrue(self.outside("direction-review", "checks.md"))
+        self.git("checkout", "--", ".")
+        corrections = self.path("board/bets/b1/corrections.md")
+        corrections.write_text("# Standing corrections\n\na new correction\n\nan old correction\n")
+        self.assertFalse(self.outside("drift-check"))             # newest first: it may add, anywhere
+        corrections.write_text("# Standing corrections\n\na new correction\n")
+        self.assertTrue(self.outside("drift-check", "corrections.md"))
+        self.assertFalse(self.outside("direction-review"))        # it may remove one that no longer applies
+
+    STOP = "Drift check 2030-06-01T10:00Z at abc, 1 sessions logged: STOP. the same case again\n"
+
+    def test_positive_control_the_record_of_checks_is_only_added_to_at_its_end(self):
+        checks = self.path("board/bets/b1/checks.md")
+        start = checks.read_text()
+        checks.write_text(start + self.STOP)
+        self.commit("a stop")
+        stopped = checks.read_text()
+        for role in ("drift-check", "direction-review"):
+            for label, changed in (("the line removed", start), ("the file emptied", ""),
+                                   ("a line put before it", start + "Review x\n" + self.STOP),
+                                   ("the line reworded", stopped.replace("STOP", "ON TRACK")),
+                                   ("its line end taken", stopped.rstrip("\n") + " and more\n"),
+                                   ("the top rewritten", stopped.replace("# Checks", "# checks"))):
+                with self.subTest(role=role, label=label):
+                    checks.write_text(changed)
+                    self.assertTrue(self.outside(role, "checks.md"))
+                    self.assertIn("may only be added to at its end", self.check("--role", role).stdout)
+            with self.subTest(role=role, label="removed"):
+                checks.unlink()
+                self.assertTrue(self.outside(role, "checks.md"))
+            checks.write_text(stopped)
+            self.assertFalse(self.outside(role))
+        self.git("add", "-A")
+        self.git("rm", "-q", "--cached", "harness/board/bets/b1/checks.md")      # staged for removal, still on disk
+        self.assertTrue(self.outside("drift-check", "checks.md"))
+
+    def test_positive_control_a_role_writes_only_its_own_kind_of_line(self):
+        checks = self.path("board/bets/b1/checks.md")
+        start = checks.read_text()
+        review = "Review 2030-06-02T10:00Z at abc, 1 sessions logged: continue\n"
+        for role, own, other in (("drift-check", self.STOP, review), ("direction-review", review, self.STOP)):
+            with self.subTest(role=role):
+                checks.write_text(start + own)
+                self.assertFalse(self.outside(role))
+                checks.write_text(start + other)
+                self.assertTrue(self.outside(role, "checks.md"))
+                self.assertIn("which only", self.check("--role", role).stdout)
+                checks.write_text(start + own + "a line of no kind\n" + other)
+                self.assertTrue(self.outside(role, "checks.md"))
+        checks.write_text(start)
+        fresh = self.path("board/bets/b2/checks.md")                 # a new bet's record, made by the review
+        fresh.parent.mkdir()
+        fresh.write_text("# Checks on bet b2\n" + self.STOP)
+        self.assertTrue(self.outside("direction-review", "b2/checks.md"))
+        fresh.write_text("# Checks on bet b2\n")
+        self.assertFalse(self.outside("direction-review"))
+
+    def test_positive_control_a_link_is_not_a_note(self):
+        note = self.path("board/inbox/verify-example.md")
+        os.symlink("../GOAL.md", note)
+        for role in ("lead", "verifier", "direction-review"):
+            self.assertTrue(self.outside(role, "verify-example.md"))
+        self.assertIn("a link, and a role writes ordinary files", self.check("--role", "lead").stdout)
+        note.unlink()
+        self.path("board/inbox/verify-example.md").write_text("an ordinary note\n")
+        self.assertFalse(self.outside("lead"))
+        self.git("add", "-A")                                        # staged as a file, then swapped for a link
+        note.unlink()
+        os.symlink("../GOAL.md", note)
+        self.assertTrue(self.outside("lead", "verify-example.md"))
+        self.git("add", "-A")                                        # staged as a link, then swapped for a file
+        note.unlink()
+        note.write_text("an ordinary note\n")
+        self.assertTrue(self.outside("lead", "verify-example.md"))
+
+    def test_positive_control_a_file_staged_for_removal_and_left_on_disk(self):
+        ledger = "harness/board/LEDGER.md"
+        self.git("update-index", "--force-remove", "--", ledger)
+        self.assertTrue((self.repo / ledger).is_file())
+        self.assertEqual(self.git("diff", "--cached", "--name-status").strip(), "D\t" + ledger)
+        self.assertTrue(self.outside("verifier", "LEDGER.md"))
+        self.assertIn("LEDGER.md: this file may only grow", self.check("--role", "verifier").stdout)
+        self.git("reset", "-q")
+        self.assertFalse(self.outside("verifier"))
+
+
+class SessionTest(Project):
+    """Whose a change is: the record made with --begin."""
+
+    def begin(self, role):
+        done = self.check("--role", role, "--begin")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout
+
+    def test_positive_control_without_a_record_everything_that_differs_is_listed(self):
+        (self.repo / "untracked-note.md").write_text("someone else's work\n")
+        done = self.check("--role", "verifier")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("outside the lane of 'verifier': untracked-note.md", done.stdout)
+        self.assertIn("there is no record of how the files stood when this session began", done.stdout)
+        self.assertIn("whoever changed it", done.stdout)
+        self.assertIn("Undo only a change this session made", done.stdout)
+        self.assertIn("Do not restore a file from the last commit", done.stdout)
+
+    def test_what_was_there_before_the_session_is_not_the_session_s(self):
+        (self.repo / "untracked-note.md").write_text("someone else's work\n")
+        (self.repo / "proof.md").write_text("the lead's work, not committed yet\n")
+        self.path("board/DIRECTION.md").write_text("the review's work, not committed yet\n")
+        self.path("board/GOAL.md").write_text("the human's work, staged\n")
+        self.git("add", "harness/board/GOAL.md")
+        said = self.begin("verifier")
+        self.assertIn("4 paths already differ from the last commit", said)
+        self.assertEqual(self.begin("verifier").count("\n"), 1)
+        done = self.check("--role", "verifier")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        for name in ("untracked-note.md", "proof.md", "harness/board/DIRECTION.md", "harness/board/GOAL.md"):
+            self.assertIn(f"not this session's: {name}: it already stood like this when the session began. "
+                          f"Leave it as it is.", done.stdout)
+        self.assertEqual([line for line in done.stdout.splitlines() if line.startswith("outside")], [])
+        self.assertIn("0 outside the lane of 'verifier'; 4 unchanged since the session began at ", done.stdout)
+        self.assertIn("; 0 gone since then", done.stdout)
+        self.assertEqual((self.repo / "untracked-note.md").read_text(), "someone else's work\n")
+
+    def test_positive_control_what_the_session_changes_is_still_reported(self):
+        (self.repo / "untracked-note.md").write_text("someone else's work\n")
+        self.path("board/DIRECTION.md").write_text("the review's work, not committed yet\n")
+        self.path("board/GOAL.md").write_text("the human's work\n")
+        self.begin("verifier")
+        (self.repo / "new-file.md").write_text("made by this session\n")               # new, outside the lane
+        (self.repo / "untracked-note.md").write_text("someone else's work, changed by this session\n")
+        self.git("add", "harness/board/GOAL.md")                                         # staged by this session
+        with open(self.path("board/LEDGER.md"), "a") as handle:
+            handle.write("| R1 | a result | verified | here | - | proof | verifier |\n")  # inside the lane
+        done = self.check("--role", "verifier")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        listed = [line for line in done.stdout.splitlines() if line.startswith("outside the lane")]
+        self.assertEqual(len(listed), 3, done.stdout)
+        self.assertIn("outside the lane of 'verifier': new-file.md: project files are outside", done.stdout)
+        self.assertIn("untracked-note.md: project files are outside this role's lane (it had already been changed "
+                      "when the session began, and has changed again)", done.stdout)
+        self.assertIn("harness/board/GOAL.md", "\n".join(listed))
+        self.assertIn("not this session's: harness/board/DIRECTION.md", done.stdout)
+        self.assertNotIn("there is no record", done.stdout)
+
+    def test_positive_control_work_of_others_put_back_or_removed_during_the_session_is_reported(self):
+        checks = self.path("board/bets/b1/checks.md")
+        with open(checks, "a") as handle:           # a verdict that its author has not committed yet
+            handle.write("Drift check 2030-06-01T10:00Z at abc, 1 sessions logged: STOP. the same case again\n")
+        (self.repo / "untracked-note.md").write_text("someone else's work\n")
+        (self.repo / "proof.md").write_text("the lead's work, not committed yet\n")
+        self.path("board/GOAL.md").write_text("the human's work, staged\n")
+        self.git("add", "harness/board/GOAL.md")
+        self.begin("direction-review")
+        self.assertEqual(self.check("--role", "direction-review").returncode, 0)
+        self.git("checkout", "--", "harness/board/bets/b1/checks.md")       # the STOP is taken out again
+        (self.repo / "untracked-note.md").unlink()
+        self.git("checkout", "--", "proof.md")
+        self.git("reset", "-q", "--", "harness/board/GOAL.md")
+        self.git("checkout", "--", "harness/board/GOAL.md")
+        done = self.check("--role", "direction-review")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        for name in ("harness/board/bets/b1/checks.md", "untracked-note.md", "proof.md", "harness/board/GOAL.md"):
+            self.assertIn(f"gone since this session began: {name}: it differed from the last commit then and "
+                          f"matches it now, and no commit took the change in.", done.stdout)
+        self.assertIn("; 4 gone since then", done.stdout)
+
+    def test_work_that_was_committed_meanwhile_is_not_reported_as_gone(self):
+        (self.repo / "proof.md").write_text("the lead's work, not committed yet\n")
+        (self.repo / "new-proof.md").write_text("more of it\n")
+        self.path("board/GOAL.md").write_text("the human's work\n")
+        self.begin("verifier")
+        self.git("add", "proof.md", "new-proof.md")
+        self.git("commit", "-q", "-m", "session\n\nRole: lead", "--", "proof.md", "new-proof.md")
+        done = self.check("--role", "verifier")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("gone since", done.stdout.replace("gone since then", ""))
+        self.git("checkout", "--", "harness/board/GOAL.md")                  # put back after another commit
+        done = self.check("--role", "verifier")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertEqual([line for line in done.stdout.splitlines() if line.startswith("gone since")],
+                         [line for line in done.stdout.splitlines() if "harness/board/GOAL.md" in line])
+        self.assertIn("; 1 gone since then", done.stdout)
+
+    def test_the_tools_own_records_coming_and_going_are_nobody_s_lost_work(self):
+        for name in ("notify-state.json.4242.tmp", "notify-state.json.lock", "guard.jsonl", "session-lead.json"):
+            self.path(f"board/metrics/{name}").write_text("{}\n")
+        self.begin("verifier")
+        for name in ("notify-state.json.4242.tmp", "notify-state.json.lock", "guard.jsonl", "session-lead.json"):
+            self.path(f"board/metrics/{name}").unlink()
+        done = self.check("--role", "verifier")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("; 0 gone since then", done.stdout)
+
+    def test_the_record_is_kept_per_role_and_is_not_part_of_the_board(self):
+        self.begin("verifier")
+        record = self.path("board/metrics/session-verifier.json")
+        self.assertTrue(record.is_file())
+        self.assertEqual(self.git("status", "--porcelain").strip(), "")                  # git is told to ignore it
+        for role in ("verifier", "lead", "drift-check"):
+            self.assertFalse(self.outside(role))
+        (self.repo / "note.md").write_text("made after the verifier began\n")
+        self.assertTrue(self.outside("verifier", "note.md"))
+        self.begin("briefer")                                    # another role's session begins later
+        self.assertFalse(self.outside("briefer"))
+        self.assertTrue(self.outside("verifier", "note.md"))
+        record.write_text("not json")                            # a record that cannot be used is no record
+        self.assertIn("there is no record", self.check("--role", "verifier").stdout)
+
+    def test_begin_goes_with_a_role_alone(self):
+        self.assertEqual(self.check("--begin").returncode, 2)
+        self.assertEqual(self.check("--since", self.base, "--begin").returncode, 2)
+        self.assertEqual(self.check("--role", "lead", "--since", self.base, "--begin").returncode, 2)
+        done = self.check("--role", "no-such-role", "--begin")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("NOT CHECKED: unknown role", done.stdout)
+        self.assertEqual(list(self.path("board/metrics").glob("session-*")), [])
 
 
 class HiddenTest(Project):
@@ -660,7 +876,129 @@ class HistoryTest(Project):
         self.commit("link", "lead")
         done = self.check("--since", base)
         self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertIn("log.md: this file may only grow", done.stdout)
+        self.assertIn("log.md: a link, and a role writes ordinary files", done.stdout)
+
+    def test_positive_control_a_link_added_as_a_note_is_reported_in_history(self):
+        os.symlink("../GOAL.md", self.path("board/inbox/verify-example.md"))
+        self.commit("new submission", "lead")
+        done = self.since()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("verify-example.md: a link, and a role writes ordinary files", done.stdout)
+
+    STOP = "Drift check 2030-06-01T10:00Z at abc, 1 sessions logged: STOP. the same case again\n"
+
+    def test_positive_control_removing_a_verdict_is_reported_in_history(self):
+        checks = self.path("board/bets/b1/checks.md")
+        start = checks.read_text()
+        checks.write_text(start + self.STOP)
+        base = self.commit("a stop", "drift-check")
+        self.assertEqual(self.check("--since", self.base).returncode, 0)
+        for role in ("direction-review", "drift-check"):
+            with self.subTest(role=role):
+                checks.write_text(start)
+                self.commit("tidy the record", role)
+                done = self.check("--since", base)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("checks.md: this file may only be added to at its end", done.stdout)
+                checks.write_text(start + self.STOP)
+                base = self.commit("the human puts it back")
+
+    def test_positive_control_a_line_in_another_role_s_name_is_reported_in_history(self):
+        checks = self.path("board/bets/b1/checks.md")
+        with open(checks, "a") as handle:
+            handle.write("Review 2030-06-02T10:00Z at abc, 1 sessions logged: continue\n")
+        self.commit("a decision", "drift-check")
+        done = self.since()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn('checks.md: it adds a line that begins "Review", which only direction-review may write',
+                      done.stdout)
+        with open(checks, "a") as handle:
+            handle.write(self.STOP)
+        base = self.git("rev-parse", "HEAD").strip()
+        self.commit("a verdict", "direction-review")
+        done = self.check("--since", base)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn('it adds a line that begins "Drift check", which only drift-check may write', done.stdout)
+
+    def test_positive_control_a_wider_table_on_one_branch_does_nothing_for_another(self):
+        self.git("checkout", "-q", "-b", "report")
+        (self.repo / "project-note.md").write_text("a project file\n")
+        report = self.commit("report", "briefer")
+        self.assertEqual(self.since().returncode, 1)
+        self.git("checkout", "-q", "main")
+        table = self.path("roles/permissions.json")
+        data = json.loads(table.read_text())
+        data["briefer"]["project_files"] = True
+        table.write_text(json.dumps(data))
+        human = self.commit("let the briefer write project files")
+        self.git("merge", "-q", "--no-ff", "-m", "merge the report", "report")
+        done = self.since()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn(f"outside the lane of 'briefer' in commit {report[:12]}: project-note.md", done.stdout)
+        self.assertIn(f"note: commit {human[:12]} names no role and changes the lanes", done.stdout)
+        (self.repo / "second-note.md").write_text("after the merge\n")       # made under the wider table
+        later = self.commit("second report", "briefer")
+        done = self.since()
+        self.assertNotIn(later[:12], done.stdout)
+        self.assertEqual(len([line for line in done.stdout.splitlines() if line.startswith("outside")]), 1)
+
+    def test_a_wider_table_reaches_a_branch_once_it_is_merged_into_it(self):
+        self.git("checkout", "-q", "-b", "report")
+        (self.repo / "one.md").write_text("before\n")
+        early = self.commit("early report", "briefer")
+        self.git("checkout", "-q", "main")
+        table = self.path("roles/permissions.json")
+        data = json.loads(table.read_text())
+        data["briefer"]["project_files"] = True
+        table.write_text(json.dumps(data))
+        self.commit("let the briefer write project files")
+        self.git("checkout", "-q", "report")
+        self.git("merge", "-q", "--no-ff", "-m", "take main", "-m", "Role: briefer", "main")
+        (self.repo / "two.md").write_text("after\n")
+        late = self.commit("late report", "briefer")
+        done = self.since()
+        listed = [line for line in done.stdout.splitlines() if line.startswith("outside")]
+        self.assertEqual(len(listed), 1, done.stdout)
+        self.assertIn(early[:12], listed[0])
+        self.assertNotIn(late[:12], done.stdout)
+
+    def test_positive_control_a_merge_is_held_to_the_table_of_its_first_parent(self):
+        self.git("checkout", "-q", "-b", "side")
+        table = self.path("roles/permissions.json")
+        data = json.loads(table.read_text())
+        data["briefer"]["project_files"] = True
+        table.write_text(json.dumps(data))
+        self.commit("on the side, let the briefer write project files")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        (self.repo / "in-the-merge.md").write_text("written while merging\n")
+        merge = self.commit("merge the side", "briefer")
+        done = self.since()                         # the merge's first parent is the starting point itself
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn(f"outside the lane of 'briefer' in commit {merge[:12]}: in-the-merge.md", done.stdout)
+        (self.repo / "after.md").write_text("after the merge\n")
+        later = self.commit("report", "briefer")    # the table came in from a line where it was in force
+        self.assertNotIn(later[:12], self.since().stdout)
+
+    def test_positive_control_a_role_s_own_wider_table_reaches_nobody(self):
+        table = self.path("roles/permissions.json")
+        data = json.loads(table.read_text())
+        data["briefer"]["project_files"] = True
+        table.write_text(json.dumps(data))
+        widened = self.commit("help myself", "briefer")
+        (self.repo / "one.md").write_text("x\n")
+        after = self.commit("report", "briefer")
+        self.git("checkout", "-q", "-b", "side", self.base)
+        (self.repo / "side.md").write_text("x\n")
+        self.commit("side", "lead")
+        self.git("merge", "-q", "--no-ff", "-m", "take main", "-m", "Role: lead", "main")
+        (self.repo / "two.md").write_text("x\n")
+        merged = self.commit("report again", "briefer")
+        done = self.since()
+        text = done.stdout
+        self.assertIn(f"in commit {widened[:12]}: harness/roles/permissions.json", text)
+        self.assertIn(f"in commit {after[:12]}: one.md", text)
+        self.assertIn(f"in commit {merged[:12]}: two.md", text)
 
     def test_grow_only_holds_in_history(self):
         log = self.path("board/bets/b1/log.md")

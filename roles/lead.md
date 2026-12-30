@@ -6,8 +6,8 @@ session, treat every step as a session: begin it with step 1 below and end
 it with a log entry.
 **May write:** project files; new entries at the end of
 `board/bets/<bet>/log.md`; new notes in `board/inbox/`.
-**May not write:** any `card.md` or `checks.md`, `board/DIRECTION.md`,
-`board/OBLIGATIONS.md`, `board/LEDGER.md`.
+**May not write:** any `card.md`, `checks.md` or `corrections.md`,
+`board/DIRECTION.md`, `board/OBLIGATIONS.md`, `board/LEDGER.md`.
 
 First read [COMMON.md](COMMON.md).
 
@@ -18,11 +18,11 @@ Work one bet: the one you were started on, or the main bet named in
 
 ## Each session
 
-1. Run `tools/bets.py check <bet>`. If it says CLOSED, do no work on the
-   bet: give its reasons in your final message and stop. Opening a bet
-   again is for the drift check, the direction review or the human.
-2. Read the bet's `card.md`, the standing corrections at the top of its
-   `checks.md`, and the last entries of its `log.md`. Read any `verdict-`
+1. Run `python3 ./tools/bets.py check <bet>`. If it says CLOSED, do no work
+   on the bet: give its reasons in your final message and stop. Opening a
+   bet again is for the drift check, the direction review or the human.
+2. Read the bet's `card.md`, the standing corrections in its
+   `corrections.md`, and the last entries of its `log.md`. Read any `verdict-`
    note in `board/inbox/` about a result of yours, then move it to
    `board/inbox/done/`. A result the verifier did not accept is not to be
    built on.

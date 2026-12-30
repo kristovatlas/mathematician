@@ -4,8 +4,9 @@
     bets.py list [--json]                     every bet and whether it is open
     bets.py check BET                         may the lead work on it now?
     bets.py sign BET --by NAME                the human signs the card as it reads now
-    bets.py verdict BET ON-TRACK|DRIFT|STOP REASON    the drift check's verdict
-    bets.py review BET DECISION               the direction review's decision
+    bets.py mark BET                          what is there to read now (see below)
+    bets.py verdict BET ON-TRACK|DRIFT|STOP REASON --seen MARK    the drift check's verdict
+    bets.py review BET DECISION --seen MARK   the direction review's decision
     bets.py since BET                         the commit the last drift check saw
 
 "check" prints OPEN and exits 0, or prints CLOSED with every reason and
@@ -22,13 +23,23 @@ exits 1. A bet is open for work only if all of these hold:
       than two of the last five said DRIFT
     - fewer than the allowed number of sessions have been logged since the
       last drift check; a direction review does not stand in for one
-    - the card, the log and the record of checks can all be read as text
+    - the card, the log and the record of checks are all there and can
+      all be read as text
 
 A session is one "## " entry in the bet's log.md. The limits and the
 sign-offs are kept in board/gates.json, which no role may write: "sign" is
 for the human, or for a session acting on the human's direct word.
-"verdict" and "review" append one line to the bet's checks.md, with the
-time, the current commit and the number of sessions logged.
+
+A verdict covers what its author read, and no more. Before reading a bet,
+a checking role runs "mark", which prints the number of sessions logged,
+the number of lines in the record of checks and the current commit, as
+one word like s2.c3.0123456789ab. It hands that word back with --seen.
+"verdict" then records the sessions and the commit of the mark, so a
+session logged while the check was being made still waits for a check.
+"review" is refused if a check was recorded after the mark, so a STOP the
+review never saw is not answered by it. Both add one line at the end of
+the bet's checks.md and change nothing else in it; they refuse if that
+file is missing or cannot be read.
 
 Every command takes --harness DIR; by default the harness this script is
 in. Standard library only.
@@ -36,6 +47,7 @@ in. Standard library only.
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -47,22 +59,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import board  # noqa: E402
 
+try:
+    import fcntl
+except ImportError:                 # not a POSIX system: no lock is taken
+    fcntl = None
+
 GATES = {"small_bet_sessions": 5, "unchecked_sessions": 2, "signed": {}}
 VERDICTS = ("ON TRACK", "DRIFT", "STOP")
 STATUSES = ("proposed", "active", "paused", "won", "closed")
 WINDOW, DRIFTS = 5, 2
 EVENT = re.compile(r"^(Drift check|Review) (\S+) at (\S+), (\d{1,9}) sessions? logged: (.*)$", re.M)
 SESSION = re.compile(r"^## [ \t]*(\S.*)$", re.M)
+MARK = re.compile(r"s(\d{1,9})\.c(\d{1,9})\.([0-9a-f]{7,64}|none)\Z")
+FILES = ("card.md", "log.md", "checks.md")
 
 
 def read_text(path):
-    """(text, None), or ("", why) for a file that is there and cannot be
-    read as plain text. A missing file reads as empty."""
+    """(text, None), or ("", why) for a file that is missing or cannot be
+    read as plain text."""
     path = Path(path)
     try:
         data = path.read_bytes()
     except FileNotFoundError:
-        return "", None
+        return "", "is missing"
     except OSError as exc:
         return "", f"cannot be read ({exc.strerror or exc})"
     if b"\0" in data:
@@ -148,13 +167,14 @@ def state(harness, bet, now=None, gates=None):
         raise SystemExit(f"no bet '{bet}': {folder / 'card.md'} is missing")
     closed, review = [], []
     texts = {}
-    for name in ("card.md", "log.md", "checks.md"):
+    for name in FILES:
         texts[name], problem = read_text(folder / name)
         if problem:
             closed.append(f"{name} {problem}")
     card = texts["card.md"]
     if not card.strip() and not closed:
         closed.append("card.md is empty")
+    unreadable = list(closed)
     sessions = SESSION.findall(texts["log.md"])
     fields = covered(card)              # a line in the history section sets nothing
     status, written = status_line(fields)
@@ -225,6 +245,7 @@ def state(harness, bet, now=None, gates=None):
             "last_verdict": verdicts[-1] if verdicts else "-", "verdicts": verdicts,
             "unchecked": unchecked, "last_commit": next((e["commit"] for e in reversed(events)
                                                          if e["what"] == "Drift check"), ""),
+            "events": len(events), "unreadable": unreadable,
             # why it is closed, split by who can open it again
             "closed": closed + review + drift_due, "needs_review": review if status == "active" else [],
             "open": not (closed or review or drift_due)}
@@ -239,14 +260,81 @@ def head(harness):
     return done.stdout.decode().strip() if done.returncode == 0 and done.stdout.strip() else "none"
 
 
-def append_event(harness, bet, what, text, now=None):
-    current = state(harness, bet, now=now)
+def mark(harness, bet):
+    """What there is to read on a bet now, as one word: the sessions logged,
+    the lines in its record of checks, and the current commit."""
+    current = state(harness, bet)
+    if current["unreadable"]:
+        raise SystemExit(f"bet '{bet}' cannot be read: " + "; ".join(current["unreadable"]))
+    return f"s{current['sessions']}.c{current['events']}.{head(harness)}"
+
+
+def reachable(harness, commit):
+    """Is this commit the current one or an earlier point of its history?"""
+    if commit == "none":
+        return head(harness) == "none"
+    try:
+        done = subprocess.run(["git", "-C", str(harness), "merge-base", "--is-ancestor", commit, "HEAD"],
+                              capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def append_event(harness, bet, what, text, seen=None, now=None):
+    """Add one line at the end of the bet's record of checks, covering what
+    the mark `seen` names; with no mark, what is there at this moment (the
+    commands always ask for one). Returns (the line, a note or "").
+    Nothing is written unless the whole record can be read as it stands."""
+    match = MARK.match(seen) if seen is not None else None
+    if seen is not None and not match:
+        raise SystemExit("--seen needs the word that 'bets.py mark BET' printed before you read the bet, "
+                         "for example s2.c3.0123456789ab")
     path = Path(harness) / "board" / "bets" / bet / "checks.md"
-    when = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() if now is None else now))
-    line = f"{what} {when} at {head(harness)}, {current['sessions']} sessions logged: {board.one_line(text)}"
-    before = board.read(path) or f"# Checks on bet {bet}\n\n## Standing corrections\n\n## Verdicts\n\n"
-    path.write_text(before + ("" if before.endswith("\n") else "\n") + line + "\n", encoding="utf-8")
-    return line
+    if not (path.parent / "card.md").is_file():
+        raise SystemExit(f"no bet '{bet}': {path.parent / 'card.md'} is missing")
+    try:
+        # for reading and for adding at the end; never made if it is not there
+        handle = os.fdopen(os.open(path, os.O_RDWR | os.O_APPEND), "r+b")
+    except FileNotFoundError:
+        raise SystemExit(f"{path} is missing. It holds the verdicts on this bet: put it back from the project's "
+                         f"history before anything is added. Nothing was written.")
+    except OSError as exc:
+        raise SystemExit(f"{path} cannot be opened for reading and writing ({exc.strerror or exc}). "
+                         f"Nothing was written.")
+    with handle:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)      # one writer at a time: a line is added, never replaced
+        current = state(harness, bet, now=now)
+        if current["unreadable"]:
+            raise SystemExit(f"bet '{bet}' cannot be read: " + "; ".join(current["unreadable"])
+                             + ". Nothing was written.")
+        if match:
+            sessions, events, commit = int(match.group(1)), int(match.group(2)), match.group(3)
+        else:
+            sessions, events, commit = current["sessions"], current["events"], head(harness)
+        if sessions > current["sessions"] or events > current["events"] or not reachable(harness, commit):
+            raise SystemExit(f"the mark {seen} does not fit this bet as it is now ({current['sessions']} sessions "
+                             f"logged, {current['events']} lines in the record of checks, commit {head(harness)}). "
+                             f"Take a new mark and read the bet again. Nothing was written.")
+        note = ""
+        if what == "Review" and events != current["events"]:
+            late = current["events"] - events
+            raise SystemExit(f"{late} line{'s were' if late != 1 else ' was'} added to the record of checks after "
+                             f"you took the mark, so this decision would answer something you have not read. "
+                             f"Read checks.md again, take a new mark, then decide. Nothing was written.")
+        if what == "Drift check" and sessions < current["sessions"]:
+            later = current["sessions"] - sessions
+            note = (f"note: the log now holds {current['sessions']} sessions and this verdict covers the first "
+                    f"{sessions}. The other {later} still wait{'s' if later == 1 else ''} for a drift check.")
+        when = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() if now is None else now))
+        line = f"{what} {when} at {commit}, {sessions} sessions logged: {board.one_line(text)}"
+        handle.seek(0)
+        before = handle.read()
+        handle.write((b"" if not before or before.endswith(b"\n") else b"\n") + line.encode("utf-8") + b"\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return line, note
 
 
 def sign(harness, bet, by, now=None):
@@ -254,7 +342,7 @@ def sign(harness, bet, by, now=None):
         raise SystemExit("--by needs the name of the human who signs")
     card, problem = read_text(Path(harness) / "board" / "bets" / bet / "card.md")
     if problem or not card.strip():
-        raise SystemExit(f"bet '{bet}' cannot be signed: its card.md {problem or 'is missing or empty'}")
+        raise SystemExit(f"bet '{bet}' cannot be signed: its card.md {problem or 'is empty'}")
     gates = load_gates(harness)
     gates["signed"][bet] = {"by": board.one_line(by), "card": digest(card),
                             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))}
@@ -306,9 +394,14 @@ def main(argv=None):
     verdict.add_argument("verdict", type=lambda v: v.upper().replace("-", " ").replace("_", " "),
                          choices=VERDICTS, metavar="ON-TRACK|DRIFT|STOP")
     verdict.add_argument("reason")
+    verdict.add_argument("--seen", required=True, metavar="MARK",
+                         help="what 'mark' printed before you read the bet")
     review = sub.add_parser("review")
     review.add_argument("bet")
     review.add_argument("decision")
+    review.add_argument("--seen", required=True, metavar="MARK",
+                        help="what 'mark' printed before you read the bet")
+    sub.add_parser("mark").add_argument("bet")
     sub.add_parser("since").add_argument("bet")
     args = parser.parse_args(argv)
     harness = Path(args.harness).resolve() if args.harness else Path(__file__).resolve().parent.parent
@@ -345,12 +438,18 @@ def main(argv=None):
     if args.action == "verdict":
         if not board.one_line(args.reason):
             raise SystemExit("a verdict needs its reason")
-        print(append_event(harness, args.bet, "Drift check", f"{args.verdict}. {args.reason}"))
+        line, note = append_event(harness, args.bet, "Drift check", f"{args.verdict}. {args.reason}", args.seen)
+        print(line)
+        if note:
+            print(note)
         return 0
     if args.action == "review":
         if not board.one_line(args.decision):
             raise SystemExit("a review line needs the decision and its reason")
-        print(append_event(harness, args.bet, "Review", args.decision))
+        print(append_event(harness, args.bet, "Review", args.decision, args.seen)[0])
+        return 0
+    if args.action == "mark":
+        print(mark(harness, args.bet))
         return 0
     found = since(harness, args.bet)
     if not found:

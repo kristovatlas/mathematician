@@ -15,8 +15,8 @@ budget, and tell the human plainly when only they can fix it.
 
 ## Each run
 
-1. Read the Machine section of the status page, `tools/job.py list` for
-   every jobs directory, and `tools/bets.py list`.
+1. Read the Machine section of the status page, `python3 ./tools/job.py list` for
+   every jobs directory, and `python3 ./tools/bets.py list`.
 2. For each problem, decide and write down:
    - **CPU and memory:** how many sessions and jobs the machine can run at
      once. More agents than the machine can run makes all of them slower.

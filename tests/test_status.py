@@ -65,6 +65,7 @@ class Base(unittest.TestCase):
         folder.mkdir()
         (folder / "card.md").write_text(CARD.format(id=name, status=status_word, kind=kind))
         (folder / "log.md").write_text(f"# Log for bet {name}\n")
+        (folder / "checks.md").write_text(f"# Checks on bet {name}\n")
         return folder
 
     def log(self, folder, title):
@@ -419,6 +420,99 @@ class SinceTest(Base):
             self.assertTrue(line.startswith(("## ", "- ", "  - ")) or not line, repr(line))
 
 
+class RecordTest(Base):
+    """What the page says when a record was removed or is too large to compare."""
+
+    def since(self, **kwargs):
+        return self.section(self.page(**kwargs), "Since")
+
+    def test_positive_control_a_removed_log_or_record_of_checks_is_named(self):
+        folder = self.add_bet("b1", "active", "small")
+        self.log(folder, "2030-01-01 09:00: a session")
+        bets.append_event(self.harness, "b1", "Drift check", "STOP. the same case again")
+        self.commit("a stopped bet")
+        for how in ("checkin", "commit"):
+            with self.subTest(compared_with=how):
+                if how == "checkin":
+                    self.checkin()
+                else:
+                    (self.board / "metrics" / "checkin.json").unlink()
+                log, checks = (folder / "log.md").read_bytes(), (folder / "checks.md").read_bytes()
+                (folder / "log.md").unlink()
+                (folder / "checks.md").unlink()
+                text = self.since() if how == "checkin" else self.since(days=0.0001)
+                self.assertIn("The log of bet b1 was removed.", text)
+                self.assertIn("The record of checks on bet b1 was removed.", text)
+                (folder / "log.md").write_bytes(log)
+                (folder / "checks.md").write_bytes(checks)
+                self.assertNotIn("was removed", self.since() if how == "checkin" else self.since(days=0.0001))
+
+    def test_positive_control_lines_taken_out_of_the_record_of_checks_are_counted(self):
+        folder = self.add_bet("b1", "active", "small")
+        bets.append_event(self.harness, "b1", "Drift check", "STOP. the same case again")
+        self.commit("a stopped bet")
+        self.checkin()
+        (folder / "checks.md").write_text("# Checks on bet b1\n")
+        self.assertIn("1 lines of the record of checks on bet b1 were removed or rewritten.", self.since())
+
+    def test_positive_control_a_row_added_past_one_mebibyte_is_seen(self):
+        ledger = self.board / "LEDGER.md"
+        with open(ledger, "a") as handle:
+            handle.write("x" * (status.FILE_BYTES + 5) + "\n")
+        self.commit("a very long ledger")
+        row = "| R1 | a late result | verified | proved here | - | proofs/r1.md | checker |\n"
+        for how in ("checkin", "commit"):
+            with self.subTest(compared_with=how):
+                good = ledger.read_bytes()
+                if how == "checkin":
+                    self.checkin()
+                    kept = json.loads((self.board / "metrics" / "checkin.json").read_text())["files"]["LEDGER.md"]
+                    self.assertEqual(sorted(kept), ["sha256", "size"])      # not a megabyte of text
+                    since = self.since
+                else:
+                    (self.board / "metrics" / "checkin.json").unlink()
+                    since = lambda: self.since(days=0.0001)                 # noqa: E731
+                self.assertIn("Rows added to the ledger: 0", since())
+                with open(ledger, "a") as handle:
+                    handle.write(row)
+                text = since()
+                self.assertIn("Rows added to the ledger: 1", text)
+                self.assertIn("R1 · a late result · verified", text)
+                self.assertNotIn("Too large to compare", text)
+                ledger.write_bytes(good.replace(b"xxxxx", b"xxxyx", 1) + row.encode())    # changed far from its end
+                text = since()
+                self.assertIn("Too large to compare line by line, and changed otherwise than by lines added at "
+                              "the end: 1.", text)
+                self.assertIn("LEDGER.md", text)
+                ledger.write_bytes(good[:-100])                                           # and cut short
+                self.assertIn("Too large to compare line by line", since())
+                ledger.write_bytes(good)
+
+    def test_positive_control_a_merge_that_names_no_role_and_changes_the_harness_is_listed(self):
+        self.git("checkout", "-q", "-b", "side")
+        (self.repo / "note.md").write_text("work\n")
+        self.commit("side work", "lead")
+        self.git("checkout", "-q", "main")
+        (self.repo / "other.md").write_text("more\n")
+        self.commit("main work", "lead")
+        self.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        with open(self.harness / "roles" / "lead.md", "a") as handle:
+            handle.write("\nA line added while merging.\n")
+        self.commit("resolve the merge")
+        text = self.since(days=30)
+        self.assertIn("Commits that change the harness and name no role: 2.", text)       # this and the install
+        self.assertIn("resolve the merge (a merge)", text)
+        self.git("checkout", "-q", "-b", "side2")
+        (self.repo / "note2.md").write_text("work\n")
+        self.commit("more side work", "lead")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "a merge that changes nothing itself", "side2",
+                 when=self.clock + 10)                           # dated like the others, on the tests' own clock
+        text = self.since(days=30)
+        self.assertNotIn("a merge that changes nothing itself", text)
+        self.assertIn("name no role: 2.", text)
+
+
 class QueueTest(Base):
     def roles(self, **kwargs):
         found = {}
@@ -492,6 +586,77 @@ class QueueTest(Base):
         self.assertIn(["lead", "bet b1 is open for work (0 of 5 sessions used)"], lines)
         self.assertIn("| lead | bet b1 is open for work (0 of 5 sessions used) | - |",
                       self.section(self.page(), "Roles that are due"))
+
+    def test_positive_control_one_bet_s_report_does_not_count_for_another(self):
+        for name in ("b1", "b10", "b1-alt"):
+            self.add_bet(name, "proposed", "main")
+        done = self.board / "inbox" / "done"
+        (done / "obstruction-2030-01-01-b10.md").write_text("NONE FOUND for b10\n")
+        due = self.roles()["obstruction-finder"]
+        self.assertEqual(sorted(due), ["main bet b1 is proposed and has no obstruction report",
+                                       "main bet b1-alt is proposed and has no obstruction report"])
+        (self.board / "inbox" / "obstruction-2030-01-02-b1.md").write_text("FOUND for b1\n")
+        self.assertEqual(self.roles()["obstruction-finder"], ["main bet b1-alt is proposed and has no obstruction report"])
+        (done / "obstruction-b1-alt.md").write_text("NONE FOUND\n")                       # no date in the name
+        self.assertNotIn("obstruction-finder", self.roles())
+
+    def test_positive_control_a_signed_proposal_with_its_report_handled_goes_to_the_review(self):
+        self.add_bet("b1", "proposed", "main")
+        self.commit("proposal", "direction-review")
+        self.commit("yesterday's review", "direction-review")
+
+        def review():
+            return [reason for reason in self.roles().get("direction-review", []) if "b1" in reason]
+        self.assertEqual(review(), [])
+        note = self.board / "inbox" / "obstruction-2030-01-01-b1.md"
+        note.write_text("NONE FOUND for b1\n")
+        self.assertEqual(review(), [])                           # the note itself brings the review, below
+        self.assertIn("1 note waiting in the inbox", " ".join(self.roles()["direction-review"]))
+        note.rename(self.board / "inbox" / "done" / note.name)
+        self.assertEqual(review(), [])                           # handled, and waiting for the human to sign
+        bets.sign(self.harness, "b1", "A Human")
+        self.assertEqual(review(), ["main bet b1 is signed off and its obstruction report has been handled: "
+                                    "decide whether it becomes active"])
+        card = self.board / "bets" / "b1" / "card.md"
+        card.write_text(card.read_text().replace("Status: proposed", "Status: active"))
+        self.assertEqual(review(), [])
+        self.assertIn("lead", self.roles())
+
+    def guard_line(self, when, level, message="the scratch disk is 97% full", check="disk"):
+        findings = [{"level": level, "check": check, "message": message, "id": "/scratch"}] if level != "ok" else []
+        with open(self.board / "metrics" / "guard.jsonl", "a") as handle:
+            handle.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when)),
+                                     "level": level, "findings": findings}) + "\n")
+
+    def test_positive_control_new_trouble_from_the_guard_brings_the_resource_manager(self):
+        ran = self.commit("daily look", "resource-manager")
+
+        def due():
+            return [r for r in self.roles(now=ran + 7200).get("resource-manager", []) if "guard" in r]
+        self.assertEqual(due(), [])
+        self.guard_line(ran - 600, "alert")                      # trouble it has already looked at
+        self.guard_line(ran - 300, "alert")
+        self.assertEqual(due(), [])
+        self.guard_line(ran + 300, "ok")
+        self.assertEqual(due(), [])
+        for level in ("warn", "alert"):
+            with self.subTest(level=level):
+                self.guard_line(ran + 600, level)                # it came back after the run
+                self.assertEqual(due(), ["the guard reports trouble it has not looked at: "
+                                         "the scratch disk is 97% full"])
+                self.guard_line(ran + 900, "ok")
+                self.assertEqual(due(), [])
+        self.guard_line(ran - 100, "alert")
+        self.guard_line(ran + 1200, "alert")                     # the same trouble, lasting across the run
+        self.assertEqual(due(), [])
+        self.guard_line(ran + 1500, "alert", check="memory", message="memory is nearly gone")
+        with open(self.board / "metrics" / "guard.jsonl") as handle:
+            last = json.loads(handle.read().splitlines()[-1])
+        last["findings"].append({"level": "alert", "check": "disk", "message": "the scratch disk is 97% full",
+                                 "id": "/scratch"})
+        with open(self.board / "metrics" / "guard.jsonl", "a") as handle:
+            handle.write(json.dumps(last) + "\n")               # a second trouble joins the first
+        self.assertEqual(due(), ["the guard reports trouble it has not looked at: memory is nearly gone"])
 
 
 if __name__ == "__main__":

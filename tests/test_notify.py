@@ -1,5 +1,8 @@
+import contextlib
 import http.server
+import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -7,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -270,7 +274,8 @@ class MethodTest(Base):
             for name in ("notify.json", "gates.json", "guard.json", "models.json", "GOAL.md", "RULES.md"):
                 for existed in (True, False):
                     self.assertIsNotNone(check_writes.judge(f"board/{name}", permissions[role], "",
-                                                            lambda path: existed, lambda path: True), (role, name))
+                                                            lambda path: existed, lambda path: [(b"", b"x\n")]),
+                                         (role, name))
 
     def test_positive_control_more_than_one_key(self):
         self.use_file(remind_hours=24)
@@ -437,6 +442,62 @@ class SweepTest(Base):
         self.assertEqual(notify.sweep(self.harness)["new"], 1)
 
 
+class KeepTest(Base):
+    """Nothing the human was asked is lost, and a message is not held back by the tools' own records."""
+
+    def test_positive_control_a_request_that_cannot_be_read_is_not_closed(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read everything")
+        self.alert("ALERT-read.md", "What the human needs to know\n")
+        source = self.harness / "board" / "inbox" / "ALERT-read.md"
+        source.chmod(0)
+        try:
+            with self.assertRaises(SystemExit) as raised:
+                notify.close(self.harness, "ALERT-read.md", "read")
+        finally:
+            source.chmod(0o644)
+        self.assertIn("It was left where it is", str(raised.exception))
+        self.assertEqual(source.read_text(), "What the human needs to know\n")
+        self.assertFalse((source.parent / "done" / "ALERT-read.md").exists())
+
+    def test_positive_control_a_request_is_kept_whole_before_it_is_removed(self):
+        source = self.harness / "board" / "inbox" / "ALERT-odd.md"
+        said = b"not text: \xff\xfe\x00 and no line end"
+        source.write_bytes(said)
+        target = notify.close(self.harness, "ALERT-odd.md", "seen", now=0)
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_bytes(), said + b"\n\nClosed 1970-01-01 00:00 UTC: seen\n")
+        source.write_bytes(b"asked again\n")                    # the name is taken in done/: nothing is overwritten
+        with self.assertRaises(SystemExit):
+            notify.close(self.harness, "ALERT-odd.md", "again")
+        self.assertEqual(source.read_bytes(), b"asked again\n")
+        self.assertTrue(target.read_bytes().startswith(said))
+        if os.geteuid() != 0:
+            self.alert("ALERT-full.md", "another\n")
+            done = self.harness / "board" / "inbox" / "done"
+            done.chmod(0o500)                                    # nothing can be written there
+            try:
+                with self.assertRaises(SystemExit) as raised:
+                    notify.close(self.harness, "ALERT-full.md", "x")
+            finally:
+                done.chmod(0o755)
+            self.assertIn("It was left where it is", str(raised.exception))
+            self.assertTrue((self.harness / "board" / "inbox" / "ALERT-full.md").is_file())
+            self.assertEqual(sorted(p.name for p in done.iterdir() if p.name != ".gitkeep"), ["ALERT-odd.md"])
+
+    def test_positive_control_a_sweep_still_sends_when_its_own_record_cannot_be_kept(self):
+        self.use_file()
+        self.alert("ALERT-example.md", "Decision due\n")
+        (self.harness / "board" / "metrics" / "notify-state.json.lock").mkdir()      # the lock cannot be opened
+        done = subprocess.run([sys.executable, str(self.harness / "tools" / "notify.py"), "sweep"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("a message may repeat", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(len(self.sink.read_text().splitlines()), 1)
+        self.assertTrue(json.loads(done.stdout)["sent"])
+
+
 class GuardNotifyTest(Base):
     CALM = {"disk_used_pct": {"warn": 101, "alert": 102}, "disk_free_gib": {"warn": 0, "alert": -1},
             "disk_critical": {"used_pct": 101, "free_gib": -1},
@@ -454,6 +515,31 @@ class GuardNotifyTest(Base):
 
     def sent(self):
         return self.sink.read_text().splitlines() if self.sink.exists() else []
+
+    def test_positive_control_trouble_that_went_away_and_came_back_is_told_again(self):
+        self.use_file(remind_hours=24)
+
+        def run(when, level):
+            finding = guard.finding(level, "disk", "the scratch disk is full", id="/scratch")
+            with mock.patch.object(guard, "run_checks", return_value=[finding]), \
+                    mock.patch.object(time, "time", return_value=when), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return guard.main(["--notify", "--harness", str(self.harness)])
+
+        start = 2_000_000_000
+        self.assertEqual(run(start, "alert"), 2)
+        self.assertEqual(run(start + 300, "alert"), 2)
+        self.assertEqual(len(self.sent()), 1)                    # lasting trouble is told once a period
+        for minutes in range(10, 30, 5):
+            self.assertEqual(run(start + minutes * 60, "ok"), 0)
+        self.assertEqual(run(start + 1800, "alert"), 2)          # gone for under an hour: still the same trouble
+        self.assertEqual(len(self.sent()), 1)
+        for minutes in range(35, 121, 5):
+            self.assertEqual(run(start + minutes * 60, "ok"), 0)
+        self.assertEqual(run(start + 7500, "alert"), 2)          # gone for well over an hour: told again
+        self.assertEqual(len(self.sent()), 2)
+        self.assertEqual(run(start + 7800, "alert"), 2)
+        self.assertEqual(len(self.sent()), 2)
 
     def test_alert_reaches_the_human_once_and_names_no_path_when_minimal(self):
         self.use_file(detail="minimal")

@@ -1,11 +1,13 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -54,16 +56,63 @@ class InstallTest(unittest.TestCase):
         record = json.loads((self.dest / "SOURCE.json").read_text())
         self.assertIn("commit", record)
         self.assertNotIn("incomplete", record)
+        self.assertNotIn("replacing", record)
+        self.assertEqual(record["harness"], "mathematician")
+        self.assertEqual(sorted(record["files"]),
+                         sorted(p.relative_to(self.dest).as_posix() for name in ("roles", "tools")
+                                for p in (self.dest / name).rglob("*") if p.is_file()))
 
         (self.dest / "board" / "GOAL.md").write_text("our goal\n")
-        (self.dest / "roles" / "lead.md").write_text("local edit\n")
-        (self.dest / "roles" / "stale.md").write_text("left over\n")
         created, kept, _, _ = install.install(self.dest)
         self.assertEqual(created, 0)
         self.assertGreater(kept, 5)
         self.assertEqual((self.dest / "board" / "GOAL.md").read_text(), "our goal\n")
+
+    def test_positive_control_an_update_replaces_only_what_an_install_put_there(self):
+        install.install(self.dest)
+        (self.dest / "tools" / "my-script").write_text("someone's own work\n")
+        said = self.refused(self.dest)
+        self.assertIn("without any install of this harness having put them there: tools/my-script", said)
+        (self.dest / "tools" / "my-script").unlink()
+        (self.dest / "roles" / "notes").mkdir()
+        (self.dest / "roles" / "notes" / "todo.md").write_text("someone's own work\n")
+        self.assertIn("roles/notes/todo.md", self.refused(self.dest))
+        shutil.rmtree(self.dest / "roles" / "notes")
+        os.symlink(ROOT / "roles" / "verifier.md", self.dest / "roles" / "extra.md")
+        self.assertIn("roles/extra.md", self.refused(self.dest))
+        (self.dest / "roles" / "extra.md").unlink()
+
+        (self.dest / "roles" / "lead.md").write_text("a change made here after the install\n")
+        said = self.refused(self.dest)
+        self.assertIn("were changed after they were installed", said)
+        self.assertIn("roles/lead.md", said)
+        self.assertIn("--replace-changed", said)
+        done = self.tool(str(self.dest), "--replace-changed")
+        self.assertNotIn("Traceback", done.stderr)
         self.assertEqual((self.dest / "roles" / "lead.md").read_text(), (ROOT / "roles" / "lead.md").read_text())
-        self.assertFalse((self.dest / "roles" / "stale.md").exists())
+        (self.dest / "roles" / "briefer.md").unlink()           # a file that went missing is simply put back
+        install.install(self.dest)
+        self.assertTrue((self.dest / "roles" / "briefer.md").is_file())
+
+    def test_positive_control_a_record_that_only_claims_to_be_ours_authorises_nothing(self):
+        claims = {"harness": "mathematician", "format": 2, "commit": "abc123", "installed": "2026-01-01",
+                  "files": {}}
+        (self.project / "SOURCE.json").write_text(json.dumps(claims))
+        (self.project / "tools").mkdir()
+        (self.project / "tools" / "my-script").write_text("the project's own script\n")
+        self.assertIn("tools/my-script", self.refused(self.project))
+        self.assertEqual((self.project / "tools" / "my-script").read_text(), "the project's own script\n")
+
+    def test_positive_control_settings_are_read_before_the_first_install_writes_anything(self):
+        (self.dest / "board").mkdir(parents=True)
+        for name, junk in (("models.json", "{cut sho"), ("models.json", "[]"), ("notify.json", "[1]"),
+                           ("gates.json", "{cut sho")):
+            with self.subTest(name=name, junk=junk):
+                (self.dest / "board" / name).write_text(junk)
+                self.refused(self.dest)
+                self.assertFalse((self.dest / "SOURCE.json").exists())
+                self.assertFalse((self.dest / "tools").exists())
+                (self.dest / "board" / name).unlink()
 
     def test_nothing_compiled_is_copied_or_left_behind(self):
         install.install(self.dest)
@@ -90,7 +139,11 @@ class InstallTest(unittest.TestCase):
                 mine.rmdir()
 
     def test_positive_control_a_file_named_like_the_record_is_not_taken_for_an_install(self):
-        for junk in ('{"data": "x"}', "[]", "null", "{}", '{"commit": 5, "installed": "x"}', "not json"):
+        for junk in ('{"data": "x"}', "[]", "null", "{}", '{"commit": 5, "installed": "x"}', "not json",
+                     '{"project": "unrelated", "commit": "abc123", "installed": "2026-01-01"}',
+                     '{"harness": "another", "format": 2, "commit": "a", "installed": "b", "files": {}}',
+                     '{"harness": "mathematician", "format": 2, "commit": "a", "installed": "b"}',
+                     '{"harness": "mathematician", "format": 2, "commit": "a", "installed": "b", "files": {"x": 1}}'):
             with self.subTest(junk=junk):
                 (self.project / "SOURCE.json").write_text(junk)
                 (self.project / "tools").mkdir()
@@ -202,6 +255,57 @@ class InstallTest(unittest.TestCase):
         install.install(self.dest)
         self.assertFalse((self.dest / "tools.new").exists())
         self.assertEqual(self.tool("--verify", str(self.dest)).returncode, 0)
+        self.assertNotIn("incomplete", json.loads((self.dest / "SOURCE.json").read_text()))
+
+    def test_positive_control_an_update_that_stops_half_way_leaves_a_record_it_can_resume_from(self):
+        install.install(self.dest)
+        record = json.loads((self.dest / "SOURCE.json").read_text())
+        old = "print('a tool that a newer version no longer has')\n"
+        (self.dest / "tools" / "retired_tool.py").write_text(old)        # as an older version would have left it
+        record["files"]["tools/retired_tool.py"] = install.hashlib.sha256(old.encode()).hexdigest()
+        (self.dest / "SOURCE.json").write_text(json.dumps(record))
+        real, calls = shutil.copytree, []
+
+        def stops_at_the_second(source, target, **more):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError("the disk filled up")
+            return real(source, target, **more)
+
+        with mock.patch.object(install.shutil, "copytree", stops_at_the_second):
+            with self.assertRaises(OSError):
+                install.install(self.dest)
+        left = json.loads((self.dest / "SOURCE.json").read_text())
+        self.assertTrue(left["incomplete"])
+        self.assertIn("tools/retired_tool.py", left["replacing"])
+        self.assertTrue((self.dest / "tools" / "retired_tool.py").is_file())     # the old tools are still there
+        self.assertEqual(self.tool("--verify", str(self.dest)).returncode, 1)
+        install.install(self.dest)                                               # and the update can be run again
+        self.assertFalse((self.dest / "tools" / "retired_tool.py").exists())
+        after = json.loads((self.dest / "SOURCE.json").read_text())
+        self.assertNotIn("incomplete", after)
+        self.assertNotIn("replacing", after)
+        self.assertEqual(self.tool("--verify", str(self.dest)).returncode, 0)
+
+    def test_an_update_cut_short_can_be_run_again_over_what_the_older_install_left(self):
+        install.install(self.dest)
+        record = json.loads((self.dest / "SOURCE.json").read_text())
+        old = "print('a tool that a newer version no longer has')\n"
+        (self.dest / "tools" / "retired_tool.py").write_text(old)
+        (self.dest / "tools.new").mkdir()
+        (self.dest / "tools.new" / "guard.py").write_text("half a fi")           # the copy was cut short here
+        cut_short = dict(record, incomplete=True,
+                         replacing={"tools/retired_tool.py": [install.hashlib.sha256(old.encode()).hexdigest()]})
+        (self.dest / "SOURCE.json").write_text(json.dumps(cut_short))
+        install.install(self.dest)
+        self.assertFalse((self.dest / "tools" / "retired_tool.py").exists())
+        self.assertFalse((self.dest / "tools.new").exists())
+        self.assertEqual(self.tool("--verify", str(self.dest)).returncode, 0)
+
+        (self.dest / "SOURCE.json").write_text(json.dumps(cut_short))
+        (self.dest / "tools.new").mkdir()
+        (self.dest / "tools.new" / "NOTES.txt").write_text("someone's notes\n")   # not something an install copies
+        self.assertIn("tools.new/NOTES.txt", self.refused(self.dest))
 
     def test_positive_control_verify_finds_every_kind_of_difference(self):
         install.install(self.dest)
@@ -222,7 +326,9 @@ class InstallTest(unittest.TestCase):
                      "missing: roles/briefer.md", "changed: roles/permissions.json", "verify: 5 differences"):
             self.assertIn(line, done.stdout)
         self.assertNotEqual(tree(self.dest), before)
-        install.install(self.dest)
+        (self.dest / "tools" / "fnmatch.py").unlink()
+        (self.dest / "roles" / "lead.md").unlink()
+        install.install(self.dest, replace_changed=True)
 
         def differences():
             done = self.tool("--verify", str(self.dest))
@@ -251,11 +357,48 @@ class InstallTest(unittest.TestCase):
         self.assertIn("added: tools/__pycache__/guard.cpython-314.pyc", differences())
         shutil.rmtree(self.dest / "tools" / "__pycache__")
         self.assertIn("verify: 0 differences", differences())
-        for junk in ("[]", "null", "{}", "not json"):
+        for junk in ("[]", "null", "{}", "not json", '{"commit": "abc123", "installed": "2026-01-01"}'):
             (self.dest / "SOURCE.json").write_text(junk)
             self.assertIn("not the record of an install: SOURCE.json", differences())
         self.assertEqual(self.tool("--verify", str(self.dest), "--default-model", "X").returncode, 2)
         self.assertEqual(self.tool("--verify", str(Path(self.tmp.name) / "nothing-here")).returncode, 1)
+
+    def test_positive_control_every_tool_the_prompts_name_runs_from_an_install(self):
+        install.install(self.dest)
+        named, commands = set(), set()
+        for path in sorted((self.dest / "roles").glob("*.md")) + sorted((self.dest / "board").rglob("*.md")):
+            text = " ".join(path.read_text(encoding="utf-8").split())
+            self.assertEqual(re.findall(r"`tools/[a-z_]+\.py", text), [], path.name)    # one way of writing them
+            named.update(re.findall(r"\./tools/([a-z_]+\.py)", text))
+            commands.update(re.findall(r"`python3 \./tools/([a-z_]+\.py) ([a-z]+)", text))
+        self.assertGreaterEqual(len(named), 7)
+        self.assertIn(("bets.py", "mark"), commands)
+        self.assertIn(("bets.py", "verdict"), commands)
+        for tool in sorted(named):
+            with self.subTest(tool=tool):
+                full = self.dest / "tools" / tool
+                self.assertTrue(full.is_file(), tool)
+                self.assertTrue(os.access(full, os.X_OK), f"{tool} cannot be run as a program")
+                self.assertTrue(full.read_bytes().startswith(b"#!/usr/bin/env python3\n"), tool)
+                for line in (f"python3 ./tools/{tool} --help", f"./tools/{tool} --help"):
+                    done = subprocess.run(["/bin/sh", "-c", line], cwd=self.dest, capture_output=True, text=True)
+                    self.assertEqual(done.returncode, 0, line + "\n" + done.stderr)
+        for tool, word in sorted(commands):
+            with self.subTest(command=f"{tool} {word}"):
+                done = subprocess.run([sys.executable, str(self.dest / "tools" / tool), word, "--help"],
+                                      capture_output=True, text=True, cwd=self.project)
+                self.assertEqual(done.returncode, 0, done.stderr)                       # from another directory too
+        done = subprocess.run(["/bin/sh", "-c", "./tools/bets.py list"], cwd=self.dest, capture_output=True,
+                              text=True)
+        self.assertEqual((done.returncode, done.stdout), (0, "no bets yet\n"), done.stderr)
+
+    def test_a_bet_copied_from_the_template_has_every_file_the_gates_read(self):
+        install.install(self.dest)
+        shutil.copytree(self.dest / "board" / "bets" / "TEMPLATE", self.dest / "board" / "bets" / "b1")
+        current = install.bets.state(self.dest, "b1")
+        self.assertEqual(current["unreadable"], [])
+        self.assertEqual((current["sessions"], current["events"]), (0, 0))
+        self.assertTrue((self.dest / "board" / "bets" / "b1" / "corrections.md").is_file())
 
     def test_the_command_prints_schedule_lines_that_can_be_pasted(self):
         done = self.tool(str(self.dest), "--default-model", "Model A", "--model", "lead=Model B",

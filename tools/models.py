@@ -59,12 +59,15 @@ def harness_dir(given=None):
     return Path(given).resolve() if given else Path(__file__).resolve().parent.parent
 
 
-def load(harness):
-    """The election as recorded, and the names of all roles."""
+def load(harness, roles_from=None):
+    """The election as recorded, and the names of all roles. The roles are
+    those of the harness itself, or of `roles_from` when the installer
+    asks before it has copied them."""
     path = Path(harness) / "board" / "models.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        roles = sorted(json.loads((Path(harness) / "roles" / "permissions.json").read_text(encoding="utf-8")))
+        roles = sorted(json.loads((Path(roles_from or harness) / "roles" / "permissions.json")
+                                  .read_text(encoding="utf-8")))
     except (OSError, ValueError) as exc:
         raise SystemExit(f"the election of models cannot be read: {exc}")
     if not isinstance(data, dict) or not isinstance(data.get("roles", {}), dict) \

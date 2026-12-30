@@ -5,24 +5,55 @@ roles run at other times, usually as other sessions and sometimes as other
 models. You share nothing with them except the files on the board and in
 the project.
 
+## Where things are
+
+Every path in these files is written from the harness directory: the one
+that holds `roles/`, `board/` and the tools. `./tools/bets.py` is a file in
+that directory, and `python3 ./tools/bets.py check b1` is a command to run
+from there. If your working directory is somewhere else, such as the top
+of the project, put the harness directory in front, for example
+`python3 harness/tools/bets.py check b1`. The tools find their own board
+wherever they are run from.
+
 ## At the start of every run
 
 1. Read `board/GOAL.md`, `board/RULES.md` and `board/DIRECTION.md`.
-2. Run `tools/models.py get <your role>`. The human chose which model holds
-   each role. If you know that you are a different model, write
+2. Run `python3 ./tools/models.py get <your role>`. The human chose which
+   model holds each role. If you know that you are a different model, write
    `board/inbox/ALERT-<date>-wrong-model.md` saying which model you are, and
    stop.
-3. Read your role file and do what it says.
+3. Before you change anything, run
+   `python3 ./tools/check_writes.py --role <your role> --begin`. It records
+   which files already differ from the last commit. Those are work in
+   progress of the lead, another role or the human. Do not change, move,
+   restore, remove or commit them.
+4. Read your role file and do what it says.
 
 Nothing from an earlier session counts unless it is written down. If the
 board and your memory disagree, the board is right.
 
 ## At the end of every run
 
-1. Run `tools/check_writes.py --role <your role>`. If it lists a file, you
-   wrote outside your lane. Put that file back as it was and leave a note
-   for its owner in `board/inbox/`.
-2. Run `tools/status.py`, which rewrites the status page.
+1. Run `python3 ./tools/check_writes.py --role <your role>`.
+   - A line that begins `outside the lane` names a file that changed after
+     your run began and that your role may not change. If you made that
+     change, undo it by hand: take out what you added, or remove the file
+     you created. Then leave a note for the file's owner in `board/inbox/`
+     saying what you wanted changed.
+   - If you did not make the change, or are not sure that you did, leave
+     the file exactly as it is and name it in your final message. Another
+     session may be working in the same directory at the same time, and
+     the check cannot tell its changes from yours.
+   - A line that begins `not this session's` names a file that already
+     differed when you began. Leave it as it is.
+   - A line that begins `gone since this session began` names a file whose
+     uncommitted changes were put back or removed while you ran. That is
+     someone's work lost. Whether or not it was you, write
+     `board/inbox/ALERT-<date>-lost-work.md` naming the file.
+   - Never undo anything by restoring files from the last commit, by
+     stashing, or by cleaning the working tree. Those commands also
+     discard work of others that has not been committed yet.
+2. Run `python3 ./tools/status.py`, which rewrites the status page.
 3. Commit what you wrote, and only that: name the paths in the commit
    command. The last line of every commit message you write is
    `Role: <your role>`, for example `Role: verifier`. The lane check and the
@@ -57,7 +88,7 @@ board and your memory disagree, the board is right.
   adding to it. Begin it with the line `INCOMPLETE: <what is still
   missing>` and take that line out only when the work is done, so that a
   run that is cut short leaves a file that says so.
-- **Long computations go through `tools/job.py`.** Before starting one,
+- **Long computations go through `./tools/job.py`.** Before starting one,
   state what you expect and what each outcome would change. Before you
   trust a search that came back empty, run it on a case where the answer
   is known to be there.

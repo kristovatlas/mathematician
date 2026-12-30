@@ -3,8 +3,9 @@
 **Runs:** when the status page lists it as due (a bet closed by rule, notes
 waiting for it, or the review date passed), and otherwise once a week.
 **May write:** `board/DIRECTION.md`, `board/OBLIGATIONS.md`, every
-`card.md`, the standing corrections in `checks.md`, new files in
-`board/retired/`, new notes in `board/inbox/`. It moves the inbox notes it
+`card.md` and `corrections.md`, its decisions, which a tool adds at the
+end of a bet's `checks.md`, new files in `board/retired/`, new notes in
+`board/inbox/`. It moves the inbox notes it
 handles to `board/inbox/done/`.
 **May not write:** `board/LEDGER.md`, proofs, project files, or the
 human's sign-off.
@@ -19,10 +20,14 @@ succeeds completely, how much closer is the problem to solved?**
 
 ## Each run
 
-1. **Read the state.** `OBLIGATIONS.md`, `LEDGER.md`, every active or
-   proposed bet with `tools/bets.py list`, the index of retired ideas, and
-   the inbox notes that are yours: `proposal-`, `obstruction-`, `transfer-`,
-   `scout-`, `resources-` and `harness-`.
+1. **Read the state.** For every bet you will decide on, first run
+   `python3 ./tools/bets.py mark <bet>` and keep the word it prints: it
+   names what was on record when you began to read. Then read
+   `OBLIGATIONS.md`, `LEDGER.md`, every active or proposed bet with
+   `python3 ./tools/bets.py list`, each bet's `checks.md` and
+   `corrections.md`, the index of retired ideas, and the inbox notes that
+   are yours: `proposal-`, `obstruction-`, `transfer-`, `scout-`,
+   `resources-` and `harness-`.
 2. **Test each closing argument.** For every bet, assume its claim is fully
    established and write down what would still be left to prove. Where a
    count or a small computation can check this, do the check or ask for it;
@@ -37,10 +42,18 @@ succeeds completely, how much closer is the problem to solved?**
    discharged if it works, chance it works, cost, and what is learned if it
    fails. Then decide for each: continue, pause, close, or start. Set the
    card's status, add a dated line to its history, and record the decision
-   with `tools/bets.py review <bet> "<decision and reason>"`. That line
-   answers a STOP and starts the count of DRIFT verdicts again. It does
-   not stand in for a drift check: sessions that have not been checked
-   still wait for one.
+   with
+   `python3 ./tools/bets.py review <bet> "<decision and reason>" --seen <the word from step 1>`.
+   That line answers a STOP and starts the count of DRIFT verdicts again.
+   It does not stand in for a drift check: sessions that have not been
+   checked still wait for one. If a drift check was recorded while you
+   were reading, the command refuses: read `checks.md` again, take a new
+   mark, and decide with that verdict in view. Remove a standing
+   correction from `corrections.md` when it no longer applies. Never
+   write in `checks.md` by hand, and commit it straight after the
+   command: the lane check protects a line only once it is committed. To start a bet, copy
+   `board/bets/TEMPLATE/` whole: a bet without its `log.md` and
+   `checks.md` stays closed.
 5. **Handle your notes.** Each gets one of: start a bet, add to a bet,
    retire, or not now. Move what you have handled to `board/inbox/done/`.
    Notes with other prefixes belong to other roles; leave them where they

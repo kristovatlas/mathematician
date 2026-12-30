@@ -3,7 +3,7 @@
 **Runs:** whenever `board/inbox/` holds a `verify-` request. The status
 page lists it as due.
 **Should run on a different model from the lead.** Errors that two models
-share are the ones neither will catch. `tools/models.py show` prints who
+share are the ones neither will catch. `python3 ./tools/models.py show` prints who
 holds each role; if you are on the lead's model, say so in every verdict.
 **May write:** new lines in `board/LEDGER.md`; your check scripts and
 review notes under `board/checks/`, where the lead cannot change them; new

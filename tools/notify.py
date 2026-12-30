@@ -349,6 +349,20 @@ def send(harness, title, message, priority=3, kind="info", keys=(), now=None, ma
     return "sent"
 
 
+def settle(harness, prefix, now=None):
+    """Forget the keys that begin with `prefix` and have not been seen for
+    an hour. For a caller that has nothing to send this time."""
+    now = time.time() if now is None else now
+
+    def forget(state):
+        for key in [k for k in state if k.startswith(prefix)]:
+            if not 0 <= now - state[key].get("seen", state[key].get("last", 0)) < CLEARED_SECONDS:
+                del state[key]
+
+    if any(key.startswith(prefix) for key in read_state(harness)):
+        change_state(harness, forget)
+
+
 def first_line(path):
     return board.first_line(board.read(path))
 
@@ -400,7 +414,13 @@ def sweep(harness, now=None):
         for key in [k for k in state if k.startswith(("inbox:", "signoff:", "gates:")) and k not in keys]:
             del state[key]
 
-    state = change_state(harness, forget)
+    try:
+        state = change_state(harness, forget)
+    except OSError as exc:              # the message matters more than the record of it
+        print(f"notify: could not keep the record of what was sent, so a message may repeat: {exc}",
+              file=sys.stderr)
+        state = read_state(harness)
+        forget(state)
     window = config.get("remind_hours", 24) * 3600 if positive(config.get("remind_hours")) else 86400
     new = [item for item in items if item[0] not in state]
     known = [state[key] for key in keys if key in state]
@@ -431,14 +451,32 @@ def close(harness, name, note="", now=None):
     if Path(name).name != name or source not in open_alerts(harness):
         raise SystemExit(f"no open request named '{name}' in {inbox}")
     target = inbox / "done" / name
-    if target.exists():
-        raise SystemExit(f"{target} already exists")
     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() if now is None else now))
-    text = board.read(source)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text + ("" if text.endswith("\n") else "\n") + f"\nClosed {when}"
-                      + (f": {board.one_line(note)}" if note else ".") + "\n", encoding="utf-8")
-    source.unlink()
+    try:
+        said = source.read_bytes()      # whatever it holds, kept as it is
+    except OSError as exc:
+        raise SystemExit(f"{source} cannot be read ({exc.strerror or exc}), so it cannot be kept in "
+                         f"{target.parent}. It was left where it is.")
+    closing = (b"" if not said or said.endswith(b"\n") else b"\n") + (
+        f"\nClosed {when}" + (f": {board.one_line(note)}" if note else ".") + "\n").encode("utf-8")
+    made = False
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "xb") as handle:      # never over a file that is already there
+            made = True
+            handle.write(said + closing)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if target.read_bytes() != said + closing:
+            raise OSError("what was written does not read back the same")
+    except FileExistsError:
+        raise SystemExit(f"{target} already exists. The request was left where it is.")
+    except OSError as exc:
+        if made:
+            target.unlink(missing_ok=True)
+        raise SystemExit(f"the request could not be kept as {target} ({exc.strerror or exc}). "
+                         f"It was left where it is.")
+    source.unlink()                     # only now that the whole request is kept
     return target
 
 

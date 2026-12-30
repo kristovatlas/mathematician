@@ -16,7 +16,10 @@ the page.
 "checkin" records the board as it is now. "Since your last check-in" then
 compares the board with that record, line by line. With no check-in on
 record, or with --days N, the page compares with the last commit made
-more than N days ago (7 by default).
+more than N days ago (7 by default). A file larger than 1 MiB is not
+compared line by line: the record keeps its size and a fingerprint, lines
+added at its end are shown, and any other change to it is reported as a
+change that could not be shown.
 
 "queue" prints only the roles that are due, one per line, as
 role<TAB>reason, for a scheduler to read.
@@ -26,6 +29,7 @@ Standard library only.
 import argparse
 import calendar
 import difflib
+import hashlib
 import html
 import json
 import math
@@ -39,6 +43,7 @@ sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import bets  # noqa: E402
+import check_writes  # noqa: E402
 import guard  # noqa: E402
 import job  # noqa: E402
 import models  # noqa: E402
@@ -51,6 +56,8 @@ LIST_LIMIT = 15
 FILE_BYTES = 2**20
 NOT_BOARD = ("STATUS.md", "metrics/guard.jsonl", "metrics/notify-state.json", "metrics/notifications.jsonl",
              "metrics/checkin.json")
+SESSION_RECORD = re.compile(r"metrics/session-[^/]+\.json")
+OBSTRUCTION_NOTE = re.compile(r"obstruction-(?:\d{4}-\d{2}-\d{2}-)?(.+?)(?:\.md)?\Z", re.S)
 
 
 # the line that names a commit's role; check_writes.py reads it the same way
@@ -76,39 +83,74 @@ def table_rows(text):
 
 
 def snapshot(board):
-    """The text of every file on the board, by path, without the page
+    """The content of every file on the board, by path, without the page
     itself and the tools' machine-local records."""
     found = {}
     board = Path(board)
     for path in sorted(board.rglob("*")):
         name = path.relative_to(board).as_posix()
-        if not path.is_file() or name in NOT_BOARD or name.endswith((".lock", ".tmp")):
+        if (not path.is_file() or name in NOT_BOARD or name.endswith((".lock", ".tmp"))
+                or SESSION_RECORD.fullmatch(name)):
             continue
         try:
-            found[name] = path.read_bytes()[:FILE_BYTES].decode("utf-8", "replace")
+            found[name] = path.read_bytes()
         except OSError:
             pass
     return found
 
 
+def kept(data):
+    """What a record keeps of one file: its text, or for a large file its size and a fingerprint."""
+    if len(data) <= FILE_BYTES:
+        return data.decode("utf-8", "replace")
+    return {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def compare(old, new):
-    """What differs between two snapshots: a letter for each changed path
-    (A added, M changed, D removed), the lines added and how many removed."""
-    status, added, removed = {}, {}, {}
+    """What differs between an earlier snapshot and the board now: a letter
+    for each changed path (A added, M changed, D removed), the lines added,
+    how many were removed, and the paths that changed in a way that could
+    not be shown. `old` holds text, bytes, or the size and fingerprint of
+    a large file; `new` holds bytes."""
+    status, added, removed, unshown = {}, {}, {}, []
     for name in sorted(set(old) | set(new)):
         before, after = old.get(name), new.get(name)
-        if before == after:
+        if isinstance(before, bytes):
+            before = kept(before)
+        now = kept(after) if after is not None else None
+        if before == now:
             continue
         status[name] = "A" if before is None else "D" if after is None else "M"
-        left, right = (before or "").splitlines(), (after or "").splitlines()
-        plus, minus = [], 0
-        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
-            if tag in ("insert", "replace"):
-                plus += right[j1:j2]
-            if tag in ("delete", "replace"):
-                minus += i2 - i1
-        added[name], removed[name] = plus, minus
-    return {"status": status, "added": added, "removed": removed}
+        if isinstance(before, str) and (now is None or isinstance(now, str)) or (before is None and isinstance(now, str)):
+            left, right = (before or "").splitlines(), (now or "").splitlines()
+            plus, minus = [], 0
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
+                if tag in ("insert", "replace"):
+                    plus += right[j1:j2]
+                if tag in ("delete", "replace"):
+                    minus += i2 - i1
+            added[name], removed[name] = plus, minus
+            continue
+        # a large file on one side or both: only lines added at the end can be shown
+        added[name], removed[name] = [], 0
+        if before is None:
+            added[name] = after.decode("utf-8", "replace").splitlines()
+            continue
+        if after is None:
+            removed[name] = len(before.splitlines()) if isinstance(before, str) else 0
+            continue
+        if isinstance(before, str):
+            start = before.encode("utf-8")
+            size, mark = len(start), hashlib.sha256(start).hexdigest()
+        elif isinstance(before, dict) and isinstance(before.get("size"), int) and not isinstance(before["size"], bool):
+            size, mark = before["size"], before.get("sha256")
+        else:
+            size, mark = -1, None
+        if 0 <= size <= len(after) and hashlib.sha256(after[:size]).hexdigest() == mark:
+            added[name] = after[size:].decode("utf-8", "replace").splitlines()
+        else:
+            unshown.append(name)
+    return {"status": status, "added": added, "removed": removed, "unshown": unshown}
 
 
 class Repo:
@@ -150,7 +192,7 @@ class Repo:
             parts = meta.split()
             if len(parts) == 3 and parts[1] == "blob" and path.startswith(rel + "/"):
                 names.append((parts[2], path[len(rel) + 1:]))
-        names = [(sha, name) for sha, name in names if name not in NOT_BOARD]
+        names = [(sha, name) for sha, name in names if name not in NOT_BOARD and not SESSION_RECORD.fullmatch(name)]
         out = self.run("cat-file", "--batch", stdin="".join(sha + "\n" for sha, _ in names).encode(), raw=True)
         found, at = {}, 0
         for _, name in names:
@@ -159,7 +201,7 @@ class Repo:
             if end == -1 or len(header) != 3:
                 break
             size = int(header[2])
-            found[name] = out[end + 1:end + 1 + min(size, FILE_BYTES)].decode("utf-8", "replace")
+            found[name] = out[end + 1:end + 1 + size]
             at = end + 1 + size + 1
         return found
 
@@ -174,34 +216,92 @@ class Repo:
         return last
 
     def unnamed_commits(self, harness, since):
-        """Commits since `since` that change the harness and name no role."""
+        """Commits since `since` that themselves change the harness and
+        name no role. A merge is held to the paths where its result
+        differs from every parent, as check_writes.py holds it."""
         rel = harness.relative_to(self.top).as_posix()
-        paths = [rel] if rel != "." else ["board", "roles", "tools", "SOURCE.json"]
+        prefix = "" if rel == "." else rel + "/"
+        unnamed = []
+        for entry in self.run("log", "-n", "3000", f"--since={int(since)}",
+                              "--format=%H%x1f%P%x1f%s%x1f%B%x1e").split("\x1e"):
+            parts = entry.strip("\n").split("\x1f")
+            if len(parts) == 4 and not ROLE_LINE.search(parts[3]):
+                unnamed.append((parts[0], parts[1].split(), one_line(parts[2])[:80]))
+        changed = {}
+        single = [sha for sha, parents, _ in unnamed if len(parents) < 2]
+        if single:                      # one question to git for all of them
+            out = self.run("diff-tree", "--stdin", "--root", "-r", "--no-renames", "--name-only", "-z",
+                           "--format=%x1e%H%x1f", stdin="".join(sha + "\n" for sha in single).encode())
+            for record in out.split("\x1e")[1:]:
+                sha, _, names = record.partition("\x1f")
+                changed[sha] = [name for name in names.removeprefix("\0").removeprefix("\n").split("\0") if name]
+        git = check_writes.Git(self.top)
         found = []
-        for entry in self.run("log", f"--since={int(since)}", "--no-merges", "--format=%h%x1f%s%x1f%B%x1e",
-                              "--", *paths).split("\x1e"):
-            parts = entry.strip().split("\x1f")
-            if len(parts) == 3 and not ROLE_LINE.search(parts[2]):
-                found.append(f"{parts[0]} {one_line(parts[1])[:80]}")
+        for sha, parents, subject in unnamed:
+            if len(parents) > 1:
+                try:
+                    changed[sha] = list(check_writes.own_changes(git, sha)[3])
+                except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
+                    changed[sha] = None
+            if changed.get(sha) is None:
+                found.append(f"{sha[:9]} {subject} (git could not say what it changed)")
+            elif check_writes.harness_paths(changed[sha], prefix):
+                found.append(f"{sha[:9]} {subject}" + (" (a merge)" if len(parents) > 1 else ""))
         return found
 
 
-def last_json_line(path):
-    """The last line of a file of JSON lines, read from its end."""
+def json_lines(path):
+    """The last lines of a file of JSON lines, read from its end: the objects among them, oldest first."""
     try:
         with open(path, "rb") as handle:
             handle.seek(0, 2)
             handle.seek(max(0, handle.tell() - 262144))
             lines = handle.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return None
-    for line in reversed(lines):
+        return []
+    found = []
+    for line in lines:
         try:
             value = json.loads(line)
         except ValueError:
             continue
-        return value if isinstance(value, dict) else None
-    return None
+        if isinstance(value, dict):
+            found.append(value)
+    return found
+
+
+def last_json_line(path):
+    """The last line of a file of JSON lines, read from its end."""
+    found = json_lines(path)
+    return found[-1] if found else None
+
+
+def guard_trouble(records):
+    """(when the newest of the guard's present warnings and alerts first
+    appeared, what one of them says), or None if the last run found none.
+    A finding counts as the same one for as long as every run reports it."""
+    def troubles(record):
+        findings = record.get("findings") if isinstance(record.get("findings"), list) else []
+        return {f"{f.get('check')}:{f.get('id', '')}": str(f.get("message", f.get("check")))
+                for f in findings if isinstance(f, dict) and f.get("level") in ("warn", "alert")}
+
+    def when(record):
+        try:
+            return calendar.timegm(time.strptime(str(record.get("ts")), "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            return None
+
+    if not records or not troubles(records[-1]):
+        return None
+    now = troubles(records[-1])
+    first = {}
+    for key in now:
+        for record in reversed(records):
+            if key not in troubles(record):
+                break
+            first[key] = when(record)
+    newest = max(now, key=lambda key: first[key] or 0)
+    return first[newest], now[newest]
 
 
 def number(value):
@@ -270,7 +370,9 @@ def gather(harness, now=None, days=None):
         counts[value] = counts.get(value, 0) + 1
     data["ledger"] = {"rows": len(rows), "counts": counts}
 
-    data["guard"] = last_json_line(board / "metrics" / "guard.jsonl")
+    guard_records = json_lines(board / "metrics" / "guard.jsonl")
+    data["guard"] = guard_records[-1] if guard_records else None
+    data["guard_trouble"] = guard_trouble(guard_records)
     jobs = []
     try:
         config = guard.load_config(board / "guard.json" if (board / "guard.json").exists() else None)
@@ -303,8 +405,13 @@ def gather(harness, now=None, days=None):
     data["last_ran"] = repo.role_commits() if repo.top else {}
     data["notes"] = {}
     inbox = board / "inbox"
-    data["obstruction_notes"] = [p.name for folder in (inbox, inbox / "done") if folder.is_dir()
-                                 for p in folder.iterdir() if p.name.startswith("obstruction-")]
+    # which bets have an obstruction report, and whether it still waits in the inbox
+    data["obstruction_reports"] = {}
+    for folder, where in ((inbox / "done", "handled"), (inbox, "waiting")):
+        for path in folder.iterdir() if folder.is_dir() else []:
+            match = OBSTRUCTION_NOTE.match(path.name) if path.name.startswith("obstruction-") else None
+            if match:
+                data["obstruction_reports"][match.group(1)] = where
     requests = set(notify.open_alerts(harness))
     for path in sorted(inbox.iterdir()) if inbox.is_dir() else []:
         if path.is_file() and path not in requests and path.name != "README.md":
@@ -327,15 +434,25 @@ def queue(data):
                                        f"session{'s' if bet['unchecked'] != 1 else ''} without a drift check"))
         for reason in bet["needs_review"]:
             out.append(("direction-review", f"bet {bet['id']}: {reason}"))
-        if (bet["kind"] == "main" and bet["status"].startswith("proposed")
-                and not any(bet["id"] in name for name in data["obstruction_notes"])):
-            out.append(("obstruction-finder", f"main bet {bet['id']} is proposed and has no obstruction report"))
+        if bet["kind"] == "main" and bet["status"] == "proposed":
+            report = data["obstruction_reports"].get(bet["id"])
+            if report is None:
+                out.append(("obstruction-finder", f"main bet {bet['id']} is proposed and has no obstruction report"))
+            elif report == "handled" and bet["signed"] == "yes":
+                out.append(("direction-review", f"main bet {bet['id']} is signed off and its obstruction report has "
+                                                f"been handled: decide whether it becomes active"))
     due = data["direction"]["review_due"]
     try:
         if due and time.gmtime(now)[:3] > time.strptime(due, "%Y-%m-%d")[:3]:
             out.append(("direction-review", f"the review was due on {due}"))
     except ValueError:
         out.append(("direction-review", f'the review date "{one_line(due)}" is not written as YYYY-MM-DD'))
+    trouble = data.get("guard_trouble")
+    if trouble and isinstance(data["roles"].get("resource-manager"), dict):
+        began, message = trouble
+        last = data["last_ran"].get("resource-manager")
+        if began is None or last is None or last <= began:
+            out.append(("resource-manager", f"the guard reports trouble it has not looked at: {one_line(message)[:120]}"))
     for role, rules in sorted(data["roles"].items()):
         if not isinstance(rules, dict):
             continue
@@ -370,6 +487,7 @@ def since_blocks(data):
         return [("p", "Not available: there is no check-in on record and the harness is not inside a git "
                       "repository with a commit, so there is nothing to compare with.")]
     status, added, removed = changes["status"], changes["added"], changes["removed"]
+    unshown = changes.get("unshown", [])
     covered = set()
 
     def paths(pattern, letters="AMD"):
@@ -389,7 +507,9 @@ def since_blocks(data):
         by_status[value] = by_status.get(value, 0) + 1
     label = ", ".join(f"{n} {name}" for name, n in sorted(by_status.items())) or "none"
     items.append((f"**Rows added to the ledger: {len(rows)}** ({label})", limited(" · ".join(row[:3]) for row in rows)))
-    if removed.get("LEDGER.md"):
+    if status.get("LEDGER.md") == "D":
+        items.append("**The ledger was removed.** It is meant only to grow.")
+    elif removed.get("LEDGER.md"):
         items.append(f"**{removed['LEDGER.md']} ledger lines were removed or rewritten.** The ledger is meant "
                      f"only to grow.")
 
@@ -397,9 +517,19 @@ def since_blocks(data):
     for path in paths(r"bets/[^/]+/log\.md"):
         bet = path.split("/")[1]
         sessions += [f"{bet}: {line[3:].strip()}" for line in added.get(path, []) if line.startswith("## ")]
-        if removed.get(path) and status[path] == "M":
+        if status[path] == "D":
+            items.append(f"**The log of bet {bet} was removed.** The sessions spent on the bet are counted "
+                         f"from it; the bet stays closed until it is put back.")
+        elif removed.get(path):
             items.append(f"**{removed[path]} lines of the log of bet {bet} were removed or rewritten.**")
     for path in paths(r"bets/[^/]+/checks\.md"):
+        bet = path.split("/")[1]
+        if status[path] == "D":
+            items.append(f"**The record of checks on bet {bet} was removed.** It holds the drift verdicts and "
+                         f"review decisions; the bet stays closed until it is put back.")
+        elif removed.get(path):
+            items.append(f"**{removed[path]} lines of the record of checks on bet {bet} were removed or "
+                         f"rewritten.** That record is only ever added to.")
         for match in bets.EVENT.finditer("\n".join(added.get(path, []))):
             if match.group(1) == "Review":
                 reviews += 1
@@ -456,6 +586,9 @@ def since_blocks(data):
             and not (data.get("board_is_new") and status[path] == "A")]
     if rest:
         items.append((f"**Other board files changed: {len(rest)}**", limited(rest)))
+    if unshown:
+        items.append((f"**Too large to compare line by line, and changed otherwise than by lines added at "
+                      f"the end: {len(unshown)}.** What changed in them is not shown above.", limited(unshown)))
     if data["unnamed"]:
         items.append((f"**Commits that change the harness and name no role: {len(data['unnamed'])}.** "
                       f"They pass as yours. Do you know them?", limited(data["unnamed"])))
@@ -673,7 +806,8 @@ def main(argv=None):
         now = time.time()
         path = harness / "board" / "metrics" / "checkin.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"ts": now, "at": job.now_iso(now), "files": snapshot(harness / "board")})
+        path.write_text(json.dumps({"ts": now, "at": job.now_iso(now),
+                                    "files": {name: kept(data) for name, data in snapshot(harness / "board").items()}})
                         + "\n", encoding="utf-8")
         print(f"checked in at {stamp(now)}. The status page now counts from the board as it is at this moment.")
         return 0

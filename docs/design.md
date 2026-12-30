@@ -77,7 +77,9 @@ require the check to find it.
    `bets.py check` answers OPEN, and the lead is due.
 5. The lead works it in short sessions, one log entry each. After at most
    two sessions the bet closes until the drift check has looked at them
-   and recorded ON TRACK, DRIFT or STOP.
+   and recorded ON TRACK, DRIFT or STOP. The verdict covers the sessions
+   that were logged when the drift check began to read, and no later
+   ones.
 6. Results go to the verifier as `verify-` notes. Its answer comes back to
    the lead as a `verdict-` note, and a result it accepts is entered in
    the ledger.
@@ -96,10 +98,20 @@ what falls outside.
 
 - `--role NAME` reads every file of the installed harness from disk and
   compares it, byte for byte, with the last commit; it does the same for
-  what is staged. It does not ask git which files changed, so ignore
+  what is staged, and a file staged for removal counts as removed even if
+  it is still on disk. It does not ask git which files changed, so ignore
   rules, index flags, attributes and filters hide nothing. A repository of
-  its own inside the harness, and anything that is not an ordinary file,
-  is reported whatever the role.
+  its own inside the harness, a link, and anything else that is not an
+  ordinary file, is reported whatever the role.
+- `--role NAME --begin`, run at the start of a session, records how every
+  path that already differs from the last commit stands. The check at the
+  end reports those paths as not that session's unless they have changed
+  again. This is what lets the prompts say "undo what you wrote outside
+  your lane" without telling a role to undo someone else's work. The
+  check also reports a path that differed when the session began and
+  matches the last commit now, with no commit having taken the change in:
+  uncommitted work that was put back or removed. The record is a
+  machine-local file, one per role.
 - `--since REV` looks at each commit from REV to now, and holds it against
   the role named in the last `Role:` line of its message. A merge is held
   to what it changed itself: the paths where its result differs from every
@@ -111,11 +123,22 @@ what falls outside.
   last commit for `--role`, and from REV for `--since` (or, if REV is
   older than the harness, from the first commit that holds a table). When
   a later commit that names no role changes the table, it is taken to be
-  the human's and the commits after it are held against the new table.
-  The prompts, the tools and the settings the human chose are outside
-  every role's row.
-- "May only grow" means that every line that was there is still there, in
-  order and unchanged. It is tested on the bytes of the file.
+  the human's and the commits that descend from it are held against the
+  new table. Each commit is held against the table in force on its own
+  line of history, so a wider table on one branch does nothing for a
+  commit made on another branch before the two were merged. The prompts,
+  the tools and the settings the human chose are outside every role's row.
+- "May only grow" (`grow:`) means that every line that was there is still
+  there, in order and unchanged. "May only be added to at its end"
+  (`append:`) means that everything that was there is still there, byte
+  for byte, before whole new lines. Both are tested on the bytes of the
+  file. A bet's record of checks is of the second kind, because the gates
+  read the order of its lines.
+- A role's row can name, under `line_starts`, how the lines begin that
+  only it may write in the files a pattern matches. In a bet's record of
+  checks the drift check writes the lines that begin `Drift check` and the
+  direction review those that begin `Review`. Another role that adds such
+  a line is outside its lane.
 - If it cannot do its work (no git, no repository, a directory it cannot
   read) it prints `NOT CHECKED` and fails.
 
@@ -228,6 +251,24 @@ What is checked, and how far to trust it.
 - A board directory replaced by a link to somewhere else is reported as a
   change, but what lies behind the link is not looked at.
 - Empty directories are not reported.
+- Two sessions at work in one working tree at the same time cannot be
+  told apart by the check at the end of a run. Each sees the other's new
+  changes listed. The prompts tell a role to leave alone what it did not
+  change.
+- The record made with `--begin` is the role's own word. A role that
+  makes it late hides its earlier changes from the check at the end of
+  its run. The check of the commits does not use the record.
+- The lane check compares with the last commit, so it protects a line
+  only once that line is committed. A verdict that was written and not
+  yet committed can be taken out again, and the file then matches the
+  last commit. A session that made its record while the verdict was
+  there reports this as `gone since this session began`; a session with
+  no record reports nothing. The checking roles are told to commit a
+  verdict straight after recording it.
+- A merge that names a role is compared with its first parent when a file
+  may only grow or only be added to. A merge that joins two lines of
+  history which both added to the same record of checks is reported for
+  the lines that came from the other parent.
 
 **The gates on a bet**
 
@@ -235,8 +276,13 @@ What is checked, and how far to trust it.
   entry is not counted against the budget. The drift check is asked to
   notice; no script does.
 - The drift check and the direction review may both add lines to a bet's
-  record of checks. Nothing but their prompts stops one writing a line in
-  the other's name.
+  record of checks. The lane check reports a line of one kind added in a
+  commit that names the other role. A role that names the other role in
+  its commit is not found out that way.
+- A verdict is tied to a mark that the checking role takes before it
+  reads. The mark is the role's own word too: a role that takes it after
+  reading, or takes a new one without reading again, records a verdict
+  that covers more than it read.
 - The end date on a card is counted in UTC.
 - `bets.py sign` signs the card that is on disk. It prints the title, the
   budget and the card's fingerprint, and says when the card differs from

@@ -248,7 +248,10 @@ def cmd_run(args):
         return 0
     code = supervise(jobdir)
     try:
-        tail = (jobdir / "output.log").read_bytes()[-2000:].decode("utf-8", "replace")
+        with open(jobdir / "output.log", "rb") as handle:       # only its end: the log may be very large
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 2000))
+            tail = handle.read(2000).decode("utf-8", "replace")
         print(tail, end="" if tail.endswith("\n") else "\n")
     except OSError:
         pass

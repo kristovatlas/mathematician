@@ -1,10 +1,11 @@
 # Bet <id>: <short name>
 
-> Copy this directory to `bets/<id>/`. The card is written by the direction
+> Copy this whole directory to `bets/<id>/`: a bet needs its `log.md` and
+> `checks.md` to be open for work. The card is written by the direction
 > review and the human before work starts. The lead does not edit it. It
 > should fit on one screen.
 >
-> A main bet needs the human's sign-off, given with `tools/bets.py sign
+> A main bet needs the human's sign-off, given with `python3 ./tools/bets.py sign
 > <id> --by <name>`. It covers the card as it reads at that moment: a
 > later change to anything except the status line and the history section
 > ends it. The history must stay the last section. Remove these
