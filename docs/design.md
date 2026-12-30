@@ -15,6 +15,8 @@ one mechanism here that answers it.
 | A bet runs on with no end. | The budget is a number of sessions on the card. When the log holds that many, the bet closes until the direction review decides. |
 | Work piles up unreviewed in scratch directories. | Nothing counts until the verifier enters it in the ledger. The guard counts uncommitted files, stashes, and commits that are on no remote. |
 | A long computation finishes and its output is gone. | `job.py` sends output to a file and records the job. The guard reports jobs that failed, were lost or went quiet, and processes whose output nobody can read. |
+| The work exists on one machine, where any session can remove it by mistake. | Every pass of the runner pushes the branch to a remote the human names, forward only. A push that fails is reported with the number of commits that wait. |
+| The latest state is spread over branches and reviews that stay open, and no one file says where things stand. | One working branch. After every session that commits, the runner commits the status page to it and pushes, so the page on that branch is the latest. Whether a result counts is its status in the ledger, not whether a branch was merged. |
 | The disk fills, or memory runs out, and nobody tells the human. | The guard is a script on a timer that messages the human, with a louder message when a disk is nearly full. Every role is told to raise trouble in the first line. |
 | A decision waits for the human, who does not know it. | Every request to the human is a file in the inbox, and a bet that needs signing counts too. A script sends a message when something new is waiting and one reminder a day while anything is. |
 | A request to the human is quietly closed by the role that raised it. | No role may change or remove an open request. Only the human closes one, and the status page lists any that disappeared without a record. |
@@ -23,8 +25,6 @@ one mechanism here that answers it.
 | A cheap model is asked whether new outside work matters, and says no. | Noticing and judging are separate roles. A cheap model lists what is new; the strongest mathematical model decides whether it bears on the problem. |
 | More agents are started than the machine can run. | The resource manager sets a limit from measured load. |
 | Status reports go stale and disagree. | One board. The briefer reports only what is on it. |
-| The work exists on one machine, where any session can remove it by mistake. | Every pass of the runner pushes the branch to a remote the human names, forward only. A push that fails is reported with the number of commits that wait. |
-| The latest state is spread over branches and reviews that stay open, and no one file says where things stand. | One working branch. After every session that commits, the runner commits the status page to it and pushes, so the page on that branch is the latest. Whether a result counts is its status in the ledger, not whether a branch was merged. |
 | Errors survive because the author checked the work. | A separate verifier, on a different model where possible. |
 | The same failed idea is tried again. | The retired ideas, read before any new attempt, each with what would bring it back. |
 
