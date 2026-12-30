@@ -97,7 +97,7 @@ REQUEST = re.compile(r"board/inbox/alert[^/]*\Z", re.I)
 # what the tools leave beside those records while they write them, and this check's own record of
 # how the files stood when a session began
 LOCAL = re.compile(r"board/metrics/(notify-state\.json\.lock|session-[A-Za-z0-9_-]+\.json"
-                   r"|runner\.lock|runner-state\.json\.lock"
+                   r"|runner\.lock|runner-state\.json\.lock|push\.lock"
                    r"|(notify-state\.json|guard\.jsonl|session-[A-Za-z0-9_-]+\.json|runner-state\.json)\.\d+\.tmp)\Z")
 LINK = "a link, and a role writes ordinary files"
 

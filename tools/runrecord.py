@@ -58,7 +58,8 @@ def number(value):
 
 
 def fresh():
-    return {"halted": None, "pending": None, "not_ready": [], "roles": {}, "launchers": {}, "unreadable": None}
+    return {"halted": None, "pending": None, "not_ready": [], "roles": {}, "launchers": {}, "push": None,
+            "unreadable": None}
 
 
 def parse_state(text):
@@ -78,6 +79,10 @@ def parse_state(text):
         state[key] = dict(entry, ts=entry["ts"] if number(entry.get("ts")) else 0)
     if state["halted"] is not None:
         state["halted"]["why"] = str(state["halted"].get("why", "?"))
+    pushed = found.get("push")             # what became of the last pushes; backup.py keeps it
+    if pushed is not None and not isinstance(pushed, dict):
+        raise ValueError('"push" is not in the form the runner writes')
+    state["push"] = dict(pushed) if pushed is not None else None
     listed = found.get("not_ready", [])
     if not isinstance(listed, list):
         raise ValueError('"not_ready" is not a list')

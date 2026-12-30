@@ -43,6 +43,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
+import backup  # noqa: E402
 import bets  # noqa: E402
 import check_writes  # noqa: E402
 import guard  # noqa: E402
@@ -417,9 +418,13 @@ def gather(harness, now=None, days=None):
     data["last_ran"] = repo.role_commits() if repo.top else {}
     runs = runrecord.records(harness)
     settings = read_json(board / "runner.json")
+    runner_state = runrecord.read_state(harness)
+    pushes = settings.get("push") if isinstance(settings, dict) else None
     data["runner"] = {"settings": settings if isinstance(settings, dict) else None,
                       "present": (board / "runner.json").exists(),
-                      "state": runrecord.read_state(harness), "runs": runs[-RUNS_SHOWN:],
+                      "state": runner_state, "runs": runs[-RUNS_SHOWN:],
+                      "backup": backup.standing(harness, pushes if not backup.problems(pushes)[0] else None,
+                                                runner_state),
                       "damaged": runrecord.damage(harness),
                       "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
@@ -658,6 +663,13 @@ def build(data):
     needs += [f"**A record of the runner cannot be read,** and it starts nothing until it can: {one_line(line)}. "
               f"Repair the file, or move it away to begin again with nothing held back and nothing counted"
               for line in runner["damaged"]]
+    saved = runner["backup"]
+    if saved["on"] and saved["failed"]:
+        waits = (f"{saved['waiting']} commit{'s are' if saved['waiting'] != 1 else ' is'} not on the remote"
+                 if saved["waiting"] else "Commits made since then are not on the remote")
+        needs.append(f"**The work is not being backed up.** Pushes to {one_line(saved['remote'])} have failed since "
+                     f"{stamp(saved['failed'])}: {one_line(saved['why'])}. {waits}. To try now and to ask the "
+                     f"remote where it stands: `python3 ./tools/backup.py now`")
     for role, (why, until) in runrecord.held(runner["state"], now).items():
         needs.append(f"**{role} is held back**" + (f" until {stamp(until)}" if until is not None else "")
                      + f": {why}. To let it run sooner: run.py resume {role}")
@@ -803,6 +815,16 @@ def runner_blocks(data):
     if spent["tokens"] or of("tokens"):
         line += f", {spent['tokens']:,}{of('tokens')} tokens as the tools reported them"
     blocks = [("p", line + ".")]
+    saved = runner["backup"]
+    if data.get("page_for_remote") and saved["on"]:
+        # this copy is committed to be pushed: what a reader of the remote can rely on, and no count that the
+        # push carrying the page would at once make untrue
+        blocks.append(("p", f"**Backup:** the runner committed this page to be pushed to "
+                            f"{one_line(saved['remote'])} with the work it describes. Read on the remote, it "
+                            f"arrived with that work."))
+    else:
+        text = backup.describe(saved, now)
+        blocks.append(("p", "**Backup:** " + text[0].upper() + text[1:] + "."))
     waits = []
     for role, entry in sorted(state["roles"].items()):
         until = entry.get("hold_until")

@@ -60,7 +60,8 @@ Settings are in board/runner.json, which only the human changes:
       "limit_wait_minutes": 60,
       "logs": "",
       "keep_logs": 200,
-      "status_html": ""
+      "status_html": "",
+      "push": {"remote": "", "branch": ""}
     }
 
 A launcher is a way to start a model's command-line tool so that it reads
@@ -83,6 +84,17 @@ other programs beside it.
 "status_html" is a full path, which may begin with ~, where every pass
 also writes the status page as one self-contained file. Left empty, none
 is written.
+
+"push" names a remote of the repository. Every pass then pushes the branch
+the working tree is on, forward only, so that the work does not exist on
+this machine alone; after a session that made commits it first commits the
+status page, and nothing else, so that the page on the remote is the page
+as of that session. It never forces, fetches, pulls or merges. With
+"branch", only that branch is ever pushed. Left empty, nothing is pushed.
+A push that fails is tried again on the next pass, reported once, and
+counts against no role. Once a day the push is made even when nothing is
+new, so that a branch that was removed or set back on the remote is put
+right or reported. See backup.py.
 
 "logs" is where the runner keeps what each session was told and what it
 printed. Left out, that is board/metrics/sessions/ inside the harness,
@@ -168,6 +180,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import textio  # noqa: E402
 import board  # noqa: E402
+import backup  # noqa: E402
 import check_writes  # noqa: E402
 import guard  # noqa: E402
 import install  # noqa: E402
@@ -183,7 +196,7 @@ except ImportError:
 
 DEFAULTS = {"enabled": False, "launchers": {}, "minutes": 60, "least_minutes": 5, "day": {}, "roles": {},
             "order": [], "retry_minutes": 15, "strikes": 3, "limit_wait_minutes": 60, "logs": "", "keep_logs": 200,
-            "status_html": ""}
+            "status_html": "", "push": {"remote": "", "branch": ""}}
 LAUNCHER_KEYS = ("argv", "env", "limit", "refused", "usage", "count")
 ROLE_KEYS = ("minutes", "day")
 DAY_KEYS = ("sessions", "minutes", "tokens")
@@ -325,6 +338,9 @@ def problems(settings, election, roles, harness=None):
             errors.append("logs: a directory inside the harness would be read by the lane check as part of the "
                           "board. Leave it out for the default, or name a directory outside the project")
     errors += day_problems("day", settings["day"])
+    found = backup.problems(settings["push"], harness)
+    errors += found[0]
+    warnings += found[1]
     if not isinstance(settings["roles"], dict):
         errors.append("roles: must be an object")
     else:
@@ -1097,6 +1113,43 @@ def settle(harness, settings, election, record, now, has_fallback, by, out):
 
 # ---------------------------------------------------------------- one pass
 
+def push_work(harness, settings, out, now=None):
+    """Push the branch if the human named a remote and anything waits. A
+    pass goes on whatever becomes of the push."""
+    push = settings.get("push") if isinstance(settings, dict) else None
+    try:
+        if not backup.wanted(push) or backup.problems(push, harness)[0]:
+            # nothing is pushed from here; a failure kept from when it was is nobody's trouble now
+            if (runrecord.read_state(harness).get("push") or {}).get("failed_ts") is not None:
+                backup.keep(harness, lambda entry: entry.update(failed_ts=None, why=None))
+            return
+        what, why = backup.push_now(harness, push, now=now)
+        if what == "pushed":
+            out(f"run: pushed to {backup.named(push, 'remote')}")
+        elif what == "failed":
+            out(f"run: NOT BACKED UP: {why}")
+    except (OSError, ValueError, subprocess.SubprocessError, check_writes.CannotCheck) as exc:
+        out(f"run: the push could not be tried: {exc}")
+
+
+def page_for_the_remote(harness, settings, record, out, now=None):
+    """After a session that made commits: commit the status page, and only
+    it, so that the push that follows carries the page as of that session.
+    Called with the project's lock held, when no session is at work."""
+    push = settings.get("push") if isinstance(settings, dict) else None
+    if not (backup.wanted(push) and record.get("commits")) or backup.problems(push, harness)[0]:
+        return
+    try:
+        data = status.gather(harness, now=now)
+        data["page_for_remote"] = True
+        (Path(harness) / "board" / "STATUS.md").write_text(status.to_markdown(status.build(data)), encoding="utf-8")
+        made = backup.commit_page(harness)
+        if isinstance(made, str):
+            out(f"run: {made}; the push goes without it")
+    except (Exception, SystemExit) as exc:      # the session is on record by now: whatever goes wrong with the
+        out(f"run: the status page could not be committed for the push: {exc}")     # page, the pass goes on
+
+
 def housekeeping(harness, settings, out, now=None):
     """The guard, the sweep and the status page. Returns the guard's alerts
     that mean no further session should be started, as text, or None."""
@@ -1117,6 +1170,7 @@ def housekeeping(harness, settings, out, now=None):
         alert = ", ".join(bad) or None
     except (SystemExit, ValueError, OSError) as exc:
         out(f"run: the guard could not be run: {exc}")
+    push_work(harness, settings, out, now)
     try:
         notify.sweep(harness, now=now)
     except (notify.NotifyError, SystemExit, OSError) as exc:
@@ -1314,6 +1368,7 @@ def once(harness, now=None, out=print):
         out(f"run: {record['role']} ended: {record['outcome']} after {record['minutes']:g} minutes, "
             f"{record['commits']} commit{'s' if record['commits'] != 1 else ''}"
             + (f", {record['outside']} outside its lane" if record["outside"] else ""))
+        page_for_the_remote(harness, settings, record, out, now)
     finally:
         release(lock, keep=bool(left_over))
     housekeeping(harness, settings, out, now)
@@ -1373,6 +1428,7 @@ def start(harness, role, profile=None, out=print):
             out(f"  {note}")
         if record["own_files_changed"] or record.get("unrecorded"):
             out("run: the runner has stopped because of this run and starts nothing until: run.py resume")
+        page_for_the_remote(harness, settings, record, out)
     finally:
         release(lock)
     housekeeping(harness, settings, out)
@@ -1396,6 +1452,10 @@ def check(harness, out=print):
     out(f"the runner is {'enabled' if settings['enabled'] else 'NOT enabled'}; in the last 24 hours it started "
         f"{total['sessions']} session{'s' if total['sessions'] != 1 else ''} and {total['minutes']:.0f} minutes "
         f"were run")
+    if backup.wanted(settings["push"]):
+        out(backup.describe(backup.standing(harness, settings["push"], state), now))
+        for line in backup.remote_lines(harness, settings["push"]):
+            out(line)
     if state["halted"]:
         out(f"it has stopped: {state['halted']['why']}. Start it again with: run.py resume")
     elif unfinished(state) and not run_in_progress(harness):

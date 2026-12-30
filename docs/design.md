@@ -23,6 +23,8 @@ one mechanism here that answers it.
 | A cheap model is asked whether new outside work matters, and says no. | Noticing and judging are separate roles. A cheap model lists what is new; the strongest mathematical model decides whether it bears on the problem. |
 | More agents are started than the machine can run. | The resource manager sets a limit from measured load. |
 | Status reports go stale and disagree. | One board. The briefer reports only what is on it. |
+| The work exists on one machine, where any session can remove it by mistake. | Every pass of the runner pushes the branch to a remote the human names, forward only. A push that fails is reported with the number of commits that wait. |
+| The latest state is spread over branches and reviews that stay open, and no one file says where things stand. | One working branch. After every session that commits, the runner commits the status page to it and pushes, so the page on that branch is the latest. Whether a result counts is its status in the ledger, not whether a branch was merged. |
 | Errors survive because the author checked the work. | A separate verifier, on a different model where possible. |
 | The same failed idea is tried again. | The retired ideas, read before any new attempt, each with what would bring it back. |
 
@@ -257,6 +259,23 @@ not, the run got nowhere; the role waits longer each time and is then
 held back for a day while the human is told. A daily allowance bounds
 whatever that rule misses.
 
+**It keeps a copy elsewhere, and only forward.** If the human names a
+remote, every pass pushes the branch. A push reads the repository and
+writes nothing in it that a session works with, so it is made in every
+pass, also while a session runs and while the runner is stopped: the
+backup should not depend on anything else going well. The one thing the
+runner commits is the status page, alone, and only while it holds the
+project's lock after a session that made commits, when no session of its
+own is at work; the index is left as it was for every other path. It never
+forces, fetches, pulls or merges. Bringing two histories together is a
+decision, and a script that made it could lose the very work the push is
+there to keep. What git prints when a push fails can hold the address of
+the remote, and an address can hold a password, so none of it is kept:
+the runner reads the one line about the branch and records one of a few
+fixed sentences. The copy on the remote is safe from this machine only if
+the code host refuses a deletion and a forced push of that branch; the
+harness cannot set that, and says so.
+
 **It does not judge.** Whether a session's work was any good is still the
 drift check's question and the verifier's.
 
@@ -401,6 +420,20 @@ What is checked, and how far to trust it.
 - Every session is fresh. A role elected as one persistent session is
   started fresh all the same, with a warning from `run.py check`.
 - Only Linux was tried.
+
+**The backup**
+
+- It is as safe as the remote. The runner pushes forward only, but the
+  machine holds a credential that can do more. Unless the code host
+  refuses a deletion and a forced push of that branch, a session on this
+  machine can still remove the copy.
+- Work that is not committed is not pushed, and neither are the tools'
+  own records under `board/metrics/`.
+- Between two daily pushes the runner goes by its own record of what it
+  pushed. A branch removed or set back on the remote in that time is
+  found by the next daily push, or by `backup.py show`.
+- It was tested against a repository on the same disk only. A login under
+  a timer, a slow network and a code host's own refusals are untried.
 
 **The guard and jobs**
 

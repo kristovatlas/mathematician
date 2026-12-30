@@ -87,13 +87,20 @@ board and your memory disagree, the board is right.
   under that role's prefix; see `board/inbox/README.md`.
 - **Some commands are the human's alone:** `bets.py sign`, `notify.py
   close`, `notify.py send`, `notify.py setup`, `models.py set`, `status.py
-  checkin`, `install.py` and everything `run.py` does. Run one only when
+  checkin`, `install.py`, `backup.py now` and everything `run.py` does. Run one only when
   the human, in this session, tells you to. A session that the runner
   started has no human in it.
 - **Write early.** Create your output file in the first minutes and keep
   adding to it. Begin it with the line `INCOMPLETE: <what is still
   missing>` and take that line out only when the work is done, so that a
   run that is cut short leaves a file that says so.
+- **Commit as you go, and leave the remote alone.** Commit each piece of
+  work that stands on its own when it is done, not only at the end of the
+  session. What is committed can be pushed to a remote and fetched again;
+  what is not exists on this machine alone. The runner does the pushing.
+  Do not push, fetch, pull or merge yourself, and do not change a commit
+  once it is made, by amending or rebasing: it may already be on the
+  remote, and a branch that was rewritten cannot be pushed forward.
 - **Long computations go through `./tools/job.py`.** Before starting one,
   state what you expect and what each outcome would change. Before you
   trust a search that came back empty, run it on a case where the answer
