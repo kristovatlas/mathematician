@@ -8,12 +8,12 @@ does not depend on any one model or agent tool: the roles are plain text,
 the state is plain files, and the tools use only the Python standard
 library.
 
-**Status: early draft, not yet tried over a long run.** This first stage
-has the board, the role prompts, the rules that decide when work may go
-on, the guard tools, notifications to the human and a status page. You
-start each role by hand or from your own scheduler. A runner that starts
-roles on a schedule with any agent command-line tool is the next stage.
-See [docs/design.md](docs/design.md).
+**Status: early draft, not yet tried over a long run.** It has the board,
+the role prompts, the rules that decide when work may go on, the guard
+tools, notifications to the human, a status page, and a runner that starts
+the roles that are due through whichever agent command-line tools you
+name. The runner has started two real sessions in a throwaway project and
+nothing longer. See [docs/design.md](docs/design.md).
 
 ## The idea
 
@@ -52,6 +52,7 @@ says so. More roles do not fix these. Three mechanisms do.
 | `tools/job.py` | Starts a long computation so its output and its end are recorded. |
 | `tools/notify.py` | Reaches the human when a decision or an intervention is needed. |
 | `tools/status.py` | Writes the status page: what needs you, which roles are due, what has changed, where things stand. |
+| `tools/run.py` | The runner. One pass runs the guard and the sweep, rewrites the status page, and starts the first role that is due, one session at a time, within the limits you set. |
 | `tools/install.py` | Copies the harness into a project, records which model holds each role and how the human is reached, and can compare an install with this checkout. |
 | `tools/models.py` | Shows, checks and changes that election of models. |
 | `tests/` | Tests for the tools. Most include a case that must fail. |
@@ -74,8 +75,8 @@ says so. More roles do not fix these. Three mechanisms do.
 | [Harness evaluator](roles/harness-evaluator.md) | Weekly | At most one proposed change to the harness |
 
 `tools/status.py queue` prints which roles are due and why, one per line.
-The human signs off each main bet and each change to the harness, and
-answers requests.
+The runner starts them from that list, or you do. The human signs off each
+main bet and each change to the harness, and answers requests.
 
 ## Recommended models
 
@@ -131,9 +132,11 @@ on the lead's own model.
 
 The election is kept in `harness/board/models.json`, which only the human
 may change. A role can have named profiles there, for example a costly
-setting for the main bet and a persistent session for standing work. Every
-role looks itself up at the start of a run and stops if it is not the
-model that was chosen. Nothing outside the role checks this yet.
+setting for the main bet. Every role looks itself up at the start of a run
+and stops if it is not the model that was chosen. When the runner starts a
+role through a launcher that holds `{model}`, the runner passes the
+elected model to the tool, so the choice no longer rests on the role's
+word; whether the tool then used that model is the tool's business.
 
     python3 harness/tools/models.py show
 
@@ -155,14 +158,15 @@ Whoever knows the topic can read what is sent to it. Other methods are
 
 Send the test and confirm that it arrives: the tool can tell that the
 server accepted the message, not that your phone showed it. Then schedule
-the two scripts, for example every five minutes from cron. The install
-prints both lines with the full paths for your machine:
+the runner's pass, for example every five minutes from cron. The install
+prints the line with the full path for your machine:
 
-    python3 /path/to/project/harness/tools/guard.py --config /path/to/project/harness/board/guard.json --quiet --notify --log /path/to/project/harness/board/metrics/guard.jsonl
-    python3 /path/to/project/harness/tools/notify.py sweep
+    */5 * * * * python3 /path/to/project/harness/tools/run.py once >> /path/to/runner.log 2>&1
 
-Nothing reaches you unless these two are scheduled. The status page says
-so when the guard has left no recent record.
+Each pass runs the guard and the sweep and rewrites the status page.
+Nothing reaches you unless it is scheduled, and the status page says so
+when the guard has left no recent record. The pass starts no role until
+you switch that on; see "Letting the runner start the roles" below.
 
 A message passes through a service you do not control, so by default it
 carries kinds and counts only ("Waiting for you: 2 requests (1 new)."),
@@ -182,7 +186,8 @@ due, what has changed since your last check-in, the direction, the bets,
 the ledger, the state of the machine and who holds each role. It is built
 by rule from the board and from git, with no model involved. Read it on
 your code host or in any Markdown viewer; `--html FILE` also writes one
-self-contained page. Every role rebuilds it at the end of its run.
+self-contained page. Every role rebuilds it at the end of its run, and so
+does every pass of the runner.
 
 When you have read it, run `status.py checkin`. The next page then shows
 what has been added, edited and removed on the board since that moment,
@@ -204,6 +209,110 @@ and lists commits that changed the harness without naming a role.
 
    > You are the lead mathematician of this project. Read
    > `harness/roles/lead.md` and do one session.
+
+   Or let the runner start the roles, as the next section describes.
+
+### Letting the runner start the roles
+
+The runner starts the first role that is due, waits for that session to
+end, checks what it changed, and records the run. One session runs at a
+time in a project. Roles that check work go before the lead, so a lead
+session is followed by its drift check before the next lead session.
+
+Two things are yours to set up, both in files that only you change.
+
+**Launchers,** in `harness/board/runner.json`. A launcher is a way to
+start a tool so that it reads one prompt, works without a person and
+exits. These two were tried on 2026-12-30 with Claude Code 2.1.358 and
+Codex CLI 0.180.0, one session each:
+
+    {
+      "enabled": true,
+      "launchers": {
+        "claude": {
+          "argv": ["claude", "-p", "--model", "{model}", "--effort", "{effort}",
+                   "--output-format", "json", "--no-session-persistence",
+                   "--permission-mode", "acceptEdits", "--allowedTools",
+                   "Bash(python3 *) Bash(git *) Bash(ls *) Bash(cat *) Read Edit Write Glob Grep"],
+          "usage": "last-json"
+        },
+        "codex": {
+          "argv": ["codex", "exec", "--sandbox", "workspace-write", "--json", "-"],
+          "usage": "last-json"
+        }
+      },
+      "minutes": 60,
+      "day": {"sessions": 24, "minutes": 480},
+      "roles": {"lead": {"minutes": 240}}
+    }
+
+The second was tried on the tool's default model; add `"--model",
+"{model}"` to choose one, and `run.py check` warns while a launcher does
+not pass the model. The options that say what a tool may do without
+asking are part of the launcher and are your decision: a session runs
+unattended with whatever you allow here. The runner adds nothing to them.
+
+A timer starts programs with a shorter `PATH` than your shell has. Give
+each program by its full path, and if it needs others beside it, as a
+tool written for node needs node, set `PATH` under the launcher's `"env"`.
+`run.py check` says where it found each program.
+
+**Which launcher starts which role,** in `harness/board/models.json`:
+
+    python3 harness/tools/models.py set --command lead=codex --command drift-check=claude \
+        --model lead=<the name the tool knows the model by>
+
+A role with no launcher is never started by the runner and stays yours to
+start. So the runner can take over one role at a time: the checking roles
+first, say, while you still start the lead yourself.
+
+    python3 harness/tools/run.py check          what the next pass would do; starts nothing
+    python3 harness/tools/run.py start verifier  run one role now
+    python3 harness/tools/run.py stop            start nothing more until "resume"; --now also ends the session
+    python3 harness/tools/run.py stop lead       hold one role back
+    python3 harness/tools/run.py resume
+
+What the runner holds to, from outside any model:
+
+- **Time.** A session is ended at its limit in minutes, with everything it
+  started. A computation that should outlive the session goes through
+  `job.py --detach`, which the runner leaves alone.
+- **A day's allowance,** in sessions and in minutes, for the project and
+  for single roles. The runner measures both itself.
+- **No loop.** A run that leaves its role still due and makes no commit
+  got nowhere. The role waits, twice as long each time, and after three
+  such runs it is held back for a day and you are told.
+- **A usage limit or a declined task,** if you give the launcher the
+  pattern its tool prints for one (`"limit"`, `"refused"`). The launcher
+  then waits, and a role with a profile called `fallback` in the election
+  goes on with that model. No patterns are given above because we have
+  not yet seen those messages from these tools under the runner.
+- **The lane check, from outside the session.** The runner records how the
+  files stand before the session and checks them and the new commits
+  after it. It also reports a commit that names a role other than the one
+  that was running.
+- **The harness's own files.** A session that changes a prompt, a tool or
+  a settings file stops the runner until you have looked. It cannot tell
+  your own edit from a role's, so change those files between sessions, or
+  run `resume` afterwards.
+- **The branch.** A session that leaves the working tree on another
+  branch, or removes or rewrites the commits it started from, is
+  reported.
+- **Never** signing a bet, closing a request, pushing or pulling.
+
+Run the runner from a checkout of this repository, with `--harness
+/path/to/project/harness`, and it also compares the installed prompts and
+tools with that checkout before every pass. That is the arrangement in
+which a role cannot change the program that runs it without being found.
+
+**Tokens.** With `"usage": "last-json"` the runner records what the tool
+printed about its own use, and the status page adds up a day. The tools
+do not count alike. In the trial, one reported 1.1 million input tokens
+for a five-minute session, 1.05 million of them read from its cache and
+counted inside that figure; the other reported 12 input tokens and,
+apart from them, 188,000 read from cache. `"count"` says which fields the
+runner adds up for a launcher. Treat a cap on tokens as rough, and rely on
+the caps on sessions and minutes.
 
 ### Updating, and checking an install
 
@@ -247,7 +356,11 @@ role's judgment. The harness keeps the two apart.
   at the end of the record and refuse if the record is missing or cannot
   be read.
 - *Which roles are due* (`status.py queue`), from the bets, the notes in
-  the inbox, each role's timetable and the commits that name it.
+  the inbox, each role's timetable, the commits that name it and the
+  runs the runner recorded.
+- *Which role runs next, on which model and for how long* (`run.py`),
+  when you let the runner start roles: the first one due, checks before
+  work, the model you elected, and the limits in `board/runner.json`.
 - *Whether a role wrote outside its files* (`check_writes.py`). It reads
   every file of the installed harness from disk and compares it, byte for
   byte, with the last commit, without asking git which files changed.
@@ -290,12 +403,21 @@ role's judgment. The harness keeps the two apart.
 Read [the fuller list](docs/design.md#known-limits) before relying on any
 of this. The main ones:
 
-- **The checks report; they do not prevent.** The lane check finds a
-  change after it is made. A lead that ignores `bets.py check` is not
-  stopped by anything in this stage; the drift check and the status page
-  are how you would find out. A role with a shell can also change the
-  scripts that check it. `install.py --verify`, run from this checkout,
-  shows whether it did.
+- **Most checks report; they do not prevent.** The lane check finds a
+  change after it is made. A lead that you start by hand and that ignores
+  `bets.py check` is not stopped; the drift check and the status page are
+  how you would find out. The runner prevents a little more: it does not
+  start the lead on a closed bet, it ends a session at its time limit, and
+  it stops when a session changes the harness's own files. Inside its
+  session a role can still do whatever its tool allows. A role with a
+  shell can also change the scripts that check it. `install.py --verify`,
+  run from this checkout, shows whether it did, and a runner run from
+  this checkout makes that comparison before every pass.
+- **The runner has had two real sessions.** Everything else about it was
+  tested against a stand-in program. How the real tools word a usage
+  limit or a declined task, and how the runner behaves over weeks, are
+  not known yet. It starts every session fresh; a role elected as one
+  persistent session is not carried out that way.
 - **The lane check covers the harness on disk and the commits since a
   point you name.** It does not see a stash or another branch. For project
   files outside the harness it relies on `git status`, which does not show
@@ -312,7 +434,8 @@ of this. The main ones:
 - **Sessions are counted from the log.** A session that writes no log
   entry is not counted against the budget. The drift check is asked to
   notice; no script does.
-- **Token spend is not measured.** Budgets are in sessions.
+- **Token spend is only what each tool reports.** The runner records it
+  and the tools do not count alike. Budgets are in sessions and minutes.
 - **No harness makes a hard problem easy.** This one aims to put effort
   where it can close the problem, and to make a failing direction visible
   early.

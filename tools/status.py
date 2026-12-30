@@ -754,7 +754,7 @@ def build(data):
     if election["errors"]:
         blocks.append(("p", "The election of models is not complete; see Needs you."))
     else:
-        rows = [row + [""] * (5 - len(row)) for row in election["rows"]]
+        rows = [row + [""] * (6 - len(row)) for row in election["rows"]]
         blocks.append(("table", rows[0], rows[1:]))
         blocks += [("p", f"Warning: {line}") for line in election["warnings"]]
     return blocks

@@ -72,7 +72,15 @@ but a placeholder with nothing to put in it is left out, together with the
 option before it. The program is started at the top of the project, with
 MATHEMATICIAN_ROLE and MATHEMATICIAN_HARNESS in its environment. What the
 tool is allowed to do without asking is decided by the options you give it
-here; the runner adds none.
+here; the runner adds none. A timer starts programs with a short PATH, so
+give the program by its full path, and set PATH under "env" if it needs
+other programs beside it.
+
+"logs" is where the runner keeps what each session was told and what it
+printed. Left out, that is board/metrics/sessions/ inside the harness,
+which git ignores and the lane check does not read. Any other place must
+be outside the harness, and should be outside the project or ignored by
+git, or the files will be taken for changes to the project.
 
 Limits on spending. "minutes" is the longest one session may run; a role
 can have its own. "day" caps the sessions started, the minutes run and the
@@ -209,7 +217,7 @@ def day_problems(where, caps):
     return found
 
 
-def problems(settings, election, roles):
+def problems(settings, election, roles, harness=None):
     """(errors, warnings) for the settings together with the election."""
     errors, warnings = [], []
     if not isinstance(settings["enabled"], bool):
@@ -232,8 +240,17 @@ def problems(settings, election, roles):
                 for found in ANY_PLACE.findall(item):
                     if found not in PLACEHOLDERS:
                         errors.append(f"{where}: {{{found}}} is not something the runner fills in")
-            if PLACE.search(argv[0]) is None and shutil.which(argv[0]) is None:
+            env = launcher.get("env") if isinstance(launcher.get("env"), dict) else {}
+            found = None if PLACE.search(argv[0]) else shutil.which(argv[0], path=env.get("PATH"))
+            if PLACE.search(argv[0]) is None and found is None:
                 warnings.append(f"{where}: the program '{argv[0]}' is not found on this machine")
+            elif found is not None and os.sep not in argv[0] and "PATH" not in env:
+                warnings.append(f"{where}: '{argv[0]}' is found through the PATH of this shell ({found}). A timer "
+                                f"starts programs with a shorter PATH: give the full path, or set PATH under "
+                                f"\"env\" if the program needs others beside it")
+            if not any("{model}" in item for item in argv):
+                warnings.append(f"{where}: argv does not pass {{model}}, so the tool decides which model runs, "
+                                f"whatever the election says")
         for key in ("limit", "refused"):
             pattern = launcher.get(key, "")
             try:
@@ -259,6 +276,12 @@ def problems(settings, election, roles):
     for key in ("logs", "status_html"):
         if not isinstance(settings[key], str):
             errors.append(f"{key}: must be text")
+    if harness is not None and isinstance(settings["logs"], str) and settings["logs"].strip():
+        inside = Path(harness).resolve()
+        chosen = logs_dir(harness, settings)
+        if chosen == inside or inside in chosen.parents:
+            errors.append("logs: a directory inside the harness would be read by the lane check as part of the "
+                          "board. Leave it out for the default, or name a directory outside the project")
     errors += day_problems("day", settings["day"])
     if not isinstance(settings["roles"], dict):
         errors.append("roles: must be an object")
@@ -501,6 +524,17 @@ def head(git):
     return done.stdout.decode("ascii", "replace").strip() if done.returncode == 0 else None
 
 
+def branch(git):
+    """The branch the working tree is on, or None when it is on no branch."""
+    done = git.raw("symbolic-ref", "-q", "HEAD")
+    return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
+
+
+def still_holds(git, before):
+    """Is the commit the session began at still part of what HEAD holds?"""
+    return git.raw("merge-base", "--is-ancestor", before, "HEAD").returncode == 0
+
+
 def commits_since(git, before):
     """{role named or "(none)": number of commits} made after `before`."""
     span = [f"{before}..HEAD"] if before else ["HEAD"]
@@ -554,6 +588,8 @@ def prompt_for(harness, top, role, reasons, entry, profile, minutes, by):
         "The runner has already made the record that the rules below ask for with `--begin`. Do not make it "
         "again. The runner also runs the lane check when you finish; run it yourself first all the same, as "
         "the rules say.",
+        "The runner rewrites the status page before and after your session. Leave `board/STATUS.md` as it is "
+        "and do not commit it.",
         "",
         "==== roles/COMMON.md: the rules for every role ====",
         "",
@@ -684,7 +720,7 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
         note_lock(lock, holding)
 
     notes = []
-    head_before, own_before = head(git), own_files(harness)
+    head_before, own_before, branch_before = head(git), own_files(harness), branch(git)
     signed_before = digest(harness / SIGNOFFS)
     record_path, begun = None, None
     try:                                # the record of how the files stand, made by the runner and not by the role
@@ -698,8 +734,8 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
               "profile": profile or "", "role": role, "minutes": f"{minutes:g}", "harness": str(harness),
               "prompt": prompt, "prompt_file": str(prompt_path)}
     argv = fill(launcher["argv"], values)
-    on_stdin = not any(PLACE.search(item) and PLACE.search(item).group(1) in ("prompt", "prompt_file")
-                       for item in launcher["argv"])
+    on_stdin = not any(name in ("prompt", "prompt_file") for item in launcher["argv"]
+                       for name in PLACE.findall(item))
     env = dict(os.environ, **launcher.get("env", {}), MATHEMATICIAN_ROLE=role, MATHEMATICIAN_HARNESS=str(harness))
     clock = time.monotonic()
     code, how = launch(argv, prompt_path if on_stdin else None, log_path, str(top), env, minutes * 60,
@@ -720,12 +756,21 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
         notes.append(f"the files could not be checked after the session: {exc}")
         outside += 1
     head_after = head(git)
-    named = commits_since(git, head_before) if head_after != head_before else {}
-    if head_after != head_before and head_before:
+    rewritten = bool(head_before) and head_after != head_before and not still_holds(git, head_before)
+    if branch(git) != branch_before:
+        outside += 1
+        notes.append(f"the working tree was on {branch_before or 'no branch'} when the session began and is on "
+                     f"{branch(git) or 'no branch'} now")
+    if rewritten:
+        outside += 1
+        notes.append(f"the commit the session began at ({head_before[:12]}) is no longer part of the history: "
+                     f"commits were removed or rewritten, or another branch was checked out")
+    named = commits_since(git, head_before) if head_after != head_before and not rewritten else {}
+    if head_after != head_before and head_before and not rewritten:
         try:
             lines = []
             outside += check_writes.check_history(git, head_before, prefix, lines.append)
-            notes += [line for line in lines if not line.startswith(("commits", "note:"))][:10]
+            notes += [line for line in lines if not line.startswith(("history since", "note:"))][:10]
         except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
             notes.append(f"the commits could not be checked after the session: {exc}")
             outside += 1
@@ -886,7 +931,7 @@ def ready(harness, out, keep=True):
         errors, _ = models.problems(election, roles)
         lines = [f"board/models.json: {line}" for line in errors]
         if not errors:
-            lines = [f"board/runner.json: {line}" for line in problems(settings, election, roles)[0]]
+            lines = [f"board/runner.json: {line}" for line in problems(settings, election, roles, harness)[0]]
         check_writes.locate(str(harness))
     except (RunnerError, SystemExit, check_writes.CannotCheck) as exc:
         lines.append(str(exc))
@@ -979,7 +1024,24 @@ def once(harness, now=None, out=print):
         if chosen["profile"] == FALLBACK:           # the one run that was asked to use the other model
             runrecord.change_state(harness, lambda state: state["roles"].get(chosen["role"], {}).pop(
                 "fallback", None))
-        record = session(harness, settings, chosen, now=now, lock=lock)
+        try:
+            record = session(harness, settings, chosen, now=now, lock=lock)
+        except (OSError, check_writes.CannotCheck, subprocess.SubprocessError) as exc:
+            # nothing was started: say so, and let the role wait as after any run that got nowhere
+            current = head(check_writes.Git(check_writes.locate(str(harness))[1]))
+            record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when)), "start": when, "end": when,
+                      "minutes": 0, "role": chosen["role"], "by": "runner", "reasons": [],
+                      "model": chosen["entry"].get("model", ""), "effort": chosen["entry"].get("effort", ""),
+                      "profile": chosen["profile"] or "", "launcher": chosen["entry"]["command"],
+                      "outcome": "failed", "exit": None, "head_before": current, "head_after": current,
+                      "commits": 0, "commit_roles": {}, "outside": 0, "own_files_changed": [],
+                      "signoffs_changed": False, "notes": [board.one_line(f"the session could not be set up: {exc}")],
+                      "usage": None, "tokens": None, "log": ""}
+            try:
+                runrecord.append(harness, record)
+            except OSError:
+                pass
+            out(f"run: the session of {chosen['role']} could not be set up: {exc}")
         ended = when if now is not None else time.time()
         after(harness, settings, election, record, ended, has_fallback)
         out(f"run: {record['role']} ended: {record['outcome']} after {record['minutes']:g} minutes, "
@@ -1036,7 +1098,7 @@ def check(harness, out=print):
     if found is None:
         return 1
     settings, election, roles = found
-    for line in problems(settings, election, roles)[1]:
+    for line in problems(settings, election, roles, harness)[1]:
         out(f"warning: {line}")
     now = time.time()
     state = runrecord.read_state(harness)

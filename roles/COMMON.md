@@ -26,7 +26,9 @@ wherever they are run from.
    `python3 ./tools/check_writes.py --role <your role> --begin`. It records
    which files already differ from the last commit. Those are work in
    progress of the lead, another role or the human. Do not change, move,
-   restore, remove or commit them.
+   restore, remove or commit them. If the runner started you, your
+   instructions begin by saying so, and it has made this record already:
+   do not make it again.
 4. Read your role file and do what it says.
 
 Nothing from an earlier session counts unless it is written down. If the
@@ -53,7 +55,8 @@ board and your memory disagree, the board is right.
    - Never undo anything by restoring files from the last commit, by
      stashing, or by cleaning the working tree. Those commands also
      discard work of others that has not been committed yet.
-2. Run `python3 ./tools/status.py`, which rewrites the status page.
+2. Run `python3 ./tools/status.py`, which rewrites the status page. Skip
+   this step if the runner started you: it rewrites the page itself.
 3. Commit what you wrote, and only that: name the paths in the commit
    command. The last line of every commit message you write is
    `Role: <your role>`, for example `Role: verifier`. The lane check and the
@@ -82,8 +85,9 @@ board and your memory disagree, the board is right.
   under that role's prefix; see `board/inbox/README.md`.
 - **Some commands are the human's alone:** `bets.py sign`, `notify.py
   close`, `notify.py send`, `notify.py setup`, `models.py set`, `status.py
-  checkin` and `install.py`. Run one only when the human, in this session,
-  tells you to.
+  checkin`, `install.py` and everything `run.py` does. Run one only when
+  the human, in this session, tells you to. A session that the runner
+  started has no human in it.
 - **Write early.** Create your output file in the first minutes and keep
   adding to it. Begin it with the line `INCOMPLETE: <what is still
   missing>` and take that line out only when the work is done, so that a

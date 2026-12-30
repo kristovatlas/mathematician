@@ -104,6 +104,14 @@ class ElectionAtInstallTest(unittest.TestCase):
         done = run_models(self.dest, "set", "--model", "briefer=model-d")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(models.resolve(self.election(), "briefer")["model"], "model-d")
+        done = run_models(self.dest, "set", "--command", "lead=codex", "--command", "verifier=claude")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(models.resolve(self.election(), "lead")["command"], "codex")
+        shown = {line.split()[0]: line.split()[-1] for line in run_models(self.dest, "show").stdout.splitlines()}
+        self.assertEqual((shown["role"], shown["lead"], shown["verifier"], shown["briefer"]),
+                         ("by", "codex", "claude", "hand"))
+        self.assertNotEqual(run_models(self.dest, "set", "--command", "nobody=codex").returncode, 0)
+        self.assertNotEqual(run_models(self.dest, "set", "--command", "lead=").returncode, 0)
         (self.dest / "board" / "models.json").write_text(json.dumps({"default": {}, "roles": {}}))
         self.assertEqual(run_models(self.dest, "check").returncode, 1)
         self.assertEqual(run_models(self.dest, "show").returncode, 0)

@@ -24,6 +24,7 @@ it and ends by writing to it. Sessions come and go; this is what persists.
 | `guard.json` | Limits for `./tools/guard.py` | Human |
 | `models.json` | Which model holds each role | Human |
 | `notify.json` | How the human is reached | Human |
+| `runner.json` | Whether the runner starts roles, with which programs, and how much it may spend in a day | Human |
 
 Who may write what is set in `roles/permissions.json` and checked by
 `./tools/check_writes.py`. The check detects a role writing outside its

@@ -147,9 +147,12 @@ It reports and does not prevent. See the limits below.
 ## Budget
 
 A bet's budget is a number of lead sessions, because sessions can be
-counted from the log and tokens cannot yet be measured. The direction file
-holds a split between the main bet, small bets, verification, and scouts
-and upkeep. Almost all spend is the lead, so the savings are in running
+counted from the log. The runner adds a second budget, for the project
+as a whole and for single roles: sessions and minutes in any 24 hours,
+both of which it measures itself. It also records the tokens each tool
+reports, but the tools count differently, so a cap on tokens is rough.
+The direction file holds a split between the main bet, small bets,
+verification, and scouts and upkeep. Almost all spend is the lead, so the savings are in running
 one lead and not many, and in closing bets on time. The periodic roles are
 small.
 
@@ -204,15 +207,54 @@ come back here as general rules, with every detail of the project removed.
 Proposed changes are written in the project first and reviewed by the human
 before anything is sent here.
 
+## The runner
+
+`run.py once` is one pass, called by a timer. It is not a process that
+stays up: everything it knows between passes is in files, so a pass that
+is cut short loses nothing and the next one carries on.
+
+**One session at a time.** Two sessions in one working tree cannot be told
+apart by the lane check, and a machine that runs a dozen agents at once is
+soon out of memory. One lock for the project removes both. It also fits
+the rules on a bet: a lead session, then its drift check, then the next
+lead session.
+
+**Checks before work.** Of the roles that are due, those that check go
+first and the lead goes last. The periodic roles are due rarely, so the
+lead still gets most of the time.
+
+**A launcher is a list of words, not code.** Adding a tool or a model is a
+line in a settings file. The prompt is the shared rules, the role's file
+and the reasons the queue gave, in that order, and goes in on standard
+input. The runner knows nothing else about any tool.
+
+**What it enforces, as against reports.** It passes the elected model
+to the tool, where the launcher has a place for it, so the election no
+longer rests on the role's word. It makes the record of how
+the files stood before the session and keeps its own copy, so a role
+cannot make that record late. It does not start the lead on a closed bet,
+because a closed bet is not in the queue. It ends a session at its time
+limit. It stops altogether when a session changes a prompt, a tool or a
+settings file. It knows which role was running, so a commit that names
+another role is reported.
+
+**It must not loop.** A session can fail, be cut off or decline its task
+in ways no script can list in advance. So the runner does not try to
+understand the failure. It asks one question a script can answer: is the
+role still due, and did the session commit anything? If it is and it did
+not, the run got nowhere; the role waits longer each time and is then
+held back for a day while the human is told. A daily allowance bounds
+whatever that rule misses.
+
+**It does not judge.** Whether a session's work was any good is still the
+drift check's question and the verifier's.
+
 ## What comes next
 
-1. **A runner.** A small scheduler that reads `status.py queue`, starts
-   each due role through an adapter for whichever agent command-line tool
-   is in use, refuses to start the lead unless `bets.py check` says OPEN,
-   runs `check_writes.py` from outside the role's session, and records
-   each run. This is the step that turns the reports below into
-   prevention.
-2. **A budget meter** that reads token use from the adapters.
+1. **A long run.** The runner has had two real sessions. Weeks of use will
+   show what its rules miss.
+2. **Persistent sessions,** for a role that is better kept in one long
+   context. The runner starts every session fresh.
 3. **A weekly evaluation** driven by the recorded metrics.
 
 ## Known limits
@@ -224,8 +266,10 @@ What is checked, and how far to trust it.
 - A lead that does not run `bets.py check`, or runs it and works anyway,
   is not stopped. The drift check, the status page and the lane check are
   how it would be found.
-- A role checks for itself that it is the model that was chosen. Nothing
-  outside the role does.
+- A role started by hand checks for itself that it is the model that
+  was chosen. The runner passes the elected model to the tool if the
+  launcher holds `{model}`; whether the tool then uses it is the tool's
+  business.
 - The checks run from files inside the project, which a role with a shell
   can change. The lane check reports such a change, but a changed checker
   cannot be trusted to report itself. `install.py --verify`, run from a
@@ -291,6 +335,43 @@ What is checked, and how far to trust it.
   status page shows every sign-off so that one the human did not give
   would be seen.
 
+**The runner**
+
+- It has started two real sessions, one with each of two tools, in a
+  throwaway project. The rest of what it does was tested against a
+  stand-in program.
+- A session can do whatever the launcher's options allow its tool to do.
+  The runner checks afterwards; it confines nothing.
+- Run from the installed copy, the runner is one of the files a role
+  could change. A session that changes it stops the runner, but that stop
+  is recorded by the copy that was already running, and the next pass
+  runs the changed file. Run from a checkout outside the project, it
+  compares the install with the checkout before every pass.
+- Its own records under `board/metrics/` are ordinary files that a role
+  with a shell could change, the record of a stop among them.
+- "Got nowhere" means: still due, and no commit. A session that commits
+  something useless every time is not caught by that rule, only by the
+  daily allowance and the drift check.
+- A usage limit and a declined task are recognised only by the patterns
+  the human gives the launcher. Without them, each is an ordinary run
+  that got nowhere.
+- Tokens are each tool's own figure, read from the last line of output
+  that carries one. The runner does not check it, and the tools do not
+  count alike.
+- A session in progress is not ended when the machine gets into trouble.
+  The guard tells the human, and the runner starts nothing more except
+  the resource manager.
+- A runner that is ended from outside leaves its session running. The
+  next pass notices from the lock file, starts nothing and tells the
+  human. It recognises that session by its process group number; a
+  number that the system has since given to something else would hold
+  the runner back until the human runs `resume`.
+- What a session leaves running in the background after it ends is not
+  followed, unless it was started through `job.py`.
+- Every session is fresh. A role elected as one persistent session is
+  started fresh all the same, with a warning from `run.py check`.
+- Only Linux was tried.
+
 **The guard and jobs**
 
 - Nothing is watched unless the guard is scheduled. The status page says
@@ -320,4 +401,4 @@ What is checked, and how far to trust it.
 
 - Tested on Linux with one version of Python and of git. See the README.
 - The role prompts have not yet been tried over a long run.
-- Token spend is not measured.
+- Token spend is measured only as each tool reports it.

@@ -172,6 +172,7 @@ class PassTest(Base):
         (record,) = self.runs()
         self.assertEqual((record["role"], record["outcome"], record["exit"], record["by"]), ("verifier", "ok", 0, "runner"))
         self.assertEqual((record["commits"], record["commit_roles"], record["outside"]), (1, {"verifier": 1}, 0))
+        self.assertEqual(record["notes"], [])
         self.assertEqual((record["model"], record["launcher"]), ("Checker 2", "stand-in"))
         self.assertNotEqual(record["head_before"], record["head_after"])
         self.assertEqual(record["head_after"], self.git("rev-parse", "HEAD").strip())
@@ -213,6 +214,8 @@ class PassTest(Base):
         self.assertIn("- 1 note waiting in the inbox", prompt)
         self.assertIn("model Checker 2, effort high.", prompt)
         self.assertIn("You have 60 minutes.", prompt)
+        self.assertIn("Leave `board/STATUS.md` as it is and do not commit it.", prompt)
+        self.assertIn("The runner has already made the record", prompt)
         self.assertIn((self.harness / "roles" / "COMMON.md").read_text(encoding="utf-8").strip(), prompt)
         self.assertIn((self.harness / "roles" / "verifier.md").read_text(encoding="utf-8").strip(), prompt)
         self.assertNotIn("roles/lead.md", prompt)
@@ -600,6 +603,25 @@ class WatchTest(Base):
         self.assertTrue(any("name another role: direction-review" in note for note in record["notes"]))
         self.assertTrue(any("DIRECTION.md" in note for note in record["notes"]), record["notes"])
 
+    def test_positive_control_history_rewritten_or_another_branch_checked_out_is_reported(self):
+        self.note()
+        self.commit("a note")
+        self.commit("work that a session must not remove")
+        self.plan({"verifier": [{"run": ["git", "reset", "-q", "--hard", "HEAD~1"]}] + self.handles_note()})
+        self.once()
+        record = self.runs()[0]
+        self.assertGreaterEqual(record["outside"], 1)
+        self.assertTrue(any("is no longer part of the history" in note for note in record["notes"]), record["notes"])
+        self.note("verify-2030-01-02-r2.md")
+        self.commit("another note")
+        self.plan({"verifier": [{"run": ["git", "checkout", "-q", "-b", "elsewhere"]}]
+                   + self.handles_note("verify-2030-01-02-r2.md")})
+        self.once()
+        record = self.runs()[1]
+        self.assertTrue(any("was on refs/heads/main when the session began and is on refs/heads/elsewhere now"
+                            in note for note in record["notes"]), record["notes"])
+        self.assertGreaterEqual(record["outside"], 1)
+
     def test_positive_control_the_record_of_the_start_is_the_runner_s_and_a_role_cannot_make_it_again(self):
         self.note()
         self.commit("a note")
@@ -754,6 +776,58 @@ class SettingsTest(Base):
         self.assertEqual(code, 1)
         self.assertIn("run: NOT READY: board/models.json:", said)
         self.assertEqual(self.calls(), [])
+
+    def test_positive_control_output_kept_inside_the_harness_is_refused_except_in_the_default_place(self):
+        for given in ("logs", "board/logs", ".", "board/metrics/sessions"):
+            with self.subTest(given=given):
+                self.settings(logs=given)
+                election, roles = models.load(self.harness)
+                errors, _ = run.problems(run.load(self.harness), election, roles, self.harness)
+                self.assertTrue(any(line.startswith("logs: a directory inside the harness") for line in errors), errors)
+        outside = Path(self.tmp.name) / "session output"
+        self.settings(logs=str(outside))
+        election, roles = models.load(self.harness)
+        self.assertEqual(run.problems(run.load(self.harness), election, roles, self.harness)[0], [])
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+        self.once()
+        self.assertEqual(len(list(outside.iterdir())), 2)
+        self.assertEqual(self.runs()[0]["outside"], 0)
+        self.assertFalse((self.board / "metrics" / "sessions").exists())
+
+    def test_a_launcher_that_does_not_pass_the_model_and_one_found_only_through_path_are_warned_about(self):
+        _, warnings = self.problems(launchers={"stand-in": {"argv": ["git", "--version"]}})
+        self.assertTrue(any("argv does not pass {model}, so the tool decides which model runs" in line
+                            for line in warnings), warnings)
+        self.assertTrue(any("'git' is found through the PATH of this shell (" in line for line in warnings), warnings)
+        _, warnings = self.problems()
+        self.assertFalse(any("does not pass {model}" in line or "found through the PATH" in line
+                             for line in warnings), warnings)
+        _, warnings = self.problems(launchers={"stand-in": {"argv": ["git", "{model}"], "env": {"PATH": "/nowhere"}}})
+        self.assertTrue(any("the program 'git' is not found" in line for line in warnings), warnings)
+
+    def test_positive_control_a_session_that_cannot_be_set_up_is_a_failed_run_and_the_role_waits(self):
+        self.note()
+        self.commit("a note")
+        blocked = Path(self.tmp.name) / "a file where a directory is wanted"
+        blocked.write_text("x")
+        self.settings(logs=str(blocked / "output"))
+        code, said = self.once(now=self.now)
+        self.assertEqual(code, 0, said)
+        self.assertIn("run: the session of verifier could not be set up:", said)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual((self.runs()[0]["outcome"], self.runs()[0]["minutes"]), ("failed", 0))
+        self.assertEqual(self.state()["roles"]["verifier"]["strikes"], 1)
+        self.assertIn("it waits until", self.once(now=self.now + 60)[1])
+
+    def test_a_harness_outside_any_repository_is_not_ready(self):
+        import shutil
+        shutil.rmtree(self.repo / ".git")
+        code, said = self.once()
+        self.assertEqual(code, 1)
+        self.assertIn("run: NOT READY:", said)
+        self.assertIn("is not inside a git repository", said)
 
     def test_warnings_for_a_program_that_is_not_there_and_for_a_persistent_session(self):
         self.elect({"lead": {"command": "stand-in", "session": "persistent"}})
