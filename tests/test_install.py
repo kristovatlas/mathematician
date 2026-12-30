@@ -442,6 +442,15 @@ class InstallTest(unittest.TestCase):
         self.assertNotEqual(page.read_text(encoding="utf-8"), before)
         self.assertFalse((self.dest / "board" / "metrics" / "runs.jsonl").exists())
 
+    def test_the_command_says_that_who_pays_for_a_session_is_the_user_s_to_set(self):
+        for words in (("--default-model", "Model A"), ()):          # said whether or not the install is ready
+            with self.subTest(words=words):
+                done = self.tool(str(self.dest), *words)
+                said = " ".join(done.stdout.split())
+                self.assertIn("Who pays for a session is set in each model's own tool, not here", said)
+                self.assertIn("Setting that up is your responsibility; the harness does not look at it and "
+                              "does not warn about it", said)
+
     def test_the_guard_settings_that_are_installed_can_be_used_as_they_are(self):
         install.install(self.dest)
         done = subprocess.run([sys.executable, str(self.dest / "tools" / "guard.py"), "--config",

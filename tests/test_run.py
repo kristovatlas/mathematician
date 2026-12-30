@@ -1303,6 +1303,22 @@ class ReviewTest(Base):
         path.rmdir()
         self.assertIn("run: starting verifier", self.once()[1])    # removed by the human: nothing is held any more
 
+    def test_a_record_that_cannot_be_read_is_what_is_reported_when_the_install_differs_as_well(self):
+        # the pass looks at the record first; without that look it would go on to the comparison with the
+        # checkout and report a stop it cannot write down
+        self.note()
+        self.commit("a note")
+        path = runrecord.state_path(self.harness)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("{")
+        with mock.patch.object(run, "checked_against_checkout", lambda harness: ["tools/run.py"]):
+            code, said = self.once()
+        self.assertEqual(code, 1, said)
+        self.assertIn("run: NOT READY:", said)
+        self.assertNotIn("the runner has stopped", said)
+        self.assertEqual(path.read_text(), "{")
+        self.assertEqual(self.calls(), [])
+
     def test_positive_control_a_record_of_runs_that_cannot_be_read_starts_nothing(self):
         self.note()
         self.commit("a note")
@@ -1759,12 +1775,17 @@ class ReviewTest(Base):
         self.assertIn("the project's allowance is used up", self.once()[1])
 
     def test_a_lock_whose_file_cannot_be_written_is_not_kept(self):
+        seen = []                       # the handle is kept here, so that nothing but take_lock itself closes it
+
         def full(handle, entry):
+            seen.append(handle)
             raise OSError(28, "No space left on device")
 
         with mock.patch.object(run, "note_lock", full):
             with self.assertRaises(OSError):
                 run.take_lock(self.harness)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].closed)
         lock = run.take_lock(self.harness)                      # nobody holds it: it can be taken
         self.assertIsNotNone(lock)
         run.release(lock)

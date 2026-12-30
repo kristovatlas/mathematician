@@ -403,6 +403,9 @@ def main(argv=None):
           "\"enabled\": true and names a launcher for them; see run.py --help.")
     quote, python, tools = shlex.quote, sys.executable or "python3", harness / "tools"
     print(f"    {quote(python)} {quote(str(tools / 'run.py'))} once")
+    print("- Who pays for a session is set in each model's own tool, not here: the login or the key you gave "
+          "it. Setting that up is your responsibility; the harness does not look at it and does not warn "
+          "about it. Check it as the user the timer runs as, before you switch the runner on.")
     if not not_ready:
         print("\nready. Send a test message with 'notify.py test' and confirm that it arrives.")
     return not_ready

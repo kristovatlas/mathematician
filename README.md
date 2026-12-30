@@ -254,6 +254,16 @@ not pass the model. The options that say what a tool may do without
 asking are part of the launcher and are your decision: a session runs
 unattended with whatever you allow here. The runner adds nothing to them.
 
+**Who pays is set in each tool, not here.** The runner calls no model
+provider. It starts the tools you name, and each tool uses the login or
+the key you gave it: a subscription, payment by use, or the one when the
+other is used up. Setting that up is your responsibility. The harness
+does not look at it and does not warn about it. Check it as the user the
+timer runs as, before you switch the runner on: a session gets the
+environment of the pass, so a key that happens to be set there may be
+used in place of a login. The cost figure some tools print for a run is
+kept with the run as the tool reported it. It is not a bill.
+
 A timer starts programs with a shorter `PATH` than your shell has. Give
 each program by its full path, and if it needs others beside it, as a
 tool written for node needs node, set `PATH` under the launcher's `"env"`.
