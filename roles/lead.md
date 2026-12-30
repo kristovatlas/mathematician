@@ -18,7 +18,10 @@ Work one bet: the one you were started on, or the main bet named in
 
 ## Each session
 
-1. Run `python3 ./tools/bets.py check <bet>`. If it says CLOSED, do no work
+1. Find your bet. If the runner started you, its instructions name the
+   bet this session is for: work on that one. Otherwise the line `Lead
+   sessions go to` in `board/DIRECTION.md` says where sessions go. Run
+   `python3 ./tools/bets.py check <bet>`. If it says CLOSED, do no work
    on the bet: give its reasons in your final message and stop. Opening a
    bet again is for the drift check, the direction review or the human.
 2. Read the bet's `card.md`, the standing corrections in its

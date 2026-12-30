@@ -363,7 +363,11 @@ def gather(harness, now=None, days=None):
 
     direction = read(board / "DIRECTION.md")
     parts = sections(direction)
+    # the bets that lead sessions go to, in turn: ids separated by commas or spaces
+    turns = [name for name in re.split(r"[,\s]+", field(direction, "Lead sessions go to")) if name]
     data["direction"] = {"review_due": field(direction, "Next review due"),
+                         "lead_bets": turns if all(re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in turns) else [],
+                         "lead_bets_as_written": field(direction, "Lead sessions go to"),
                          "main": parts.get("Main bet", ""), "obstacle": parts.get("The current obstacle", "")}
 
     obligations = read(board / "OBLIGATIONS.md")
@@ -416,6 +420,7 @@ def gather(harness, now=None, days=None):
     data["runner"] = {"settings": settings if isinstance(settings, dict) else None,
                       "present": (board / "runner.json").exists(),
                       "state": runrecord.read_state(harness), "runs": runs[-RUNS_SHOWN:],
+                      "damaged": runrecord.damage(harness),
                       "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
     inbox = board / "inbox"
@@ -484,6 +489,8 @@ def queue(data):
             continue
         prefixes = tuple(p for p in rules.get("handles", []) if isinstance(p, str))
         mine = [age for name, age in data["notes"].items() if prefixes and name.startswith(prefixes)]
+        if role == "lead" and not any(bet["open"] for bet in data["bets"]):
+            mine = []       # the lead does no work while no bet is open, so a note alone does not make it due
         if mine:
             out.append((role, f"{len(mine)} note{'s' if len(mine) != 1 else ''} waiting in the inbox, "
                               f"the oldest for {notify.span(max(mine))}"))
@@ -648,6 +655,9 @@ def build(data):
         needs.append(f"**The runner has stopped** and starts no role: {runner['state']['halted']['why']}. "
                      f"When you have looked: run.py resume")
     needs += [f"**The runner cannot start:** {line}" for line in runner["state"]["not_ready"]]
+    needs += [f"**A record of the runner cannot be read,** and it starts nothing until it can: {one_line(line)}. "
+              f"Repair the file, or move it away to begin again with nothing held back and nothing counted"
+              for line in runner["damaged"]]
     for role, (why, until) in runrecord.held(runner["state"], now).items():
         needs.append(f"**{role} is held back**" + (f" until {stamp(until)}" if until is not None else "")
                      + f": {why}. To let it run sooner: run.py resume {role}")
@@ -678,7 +688,12 @@ def build(data):
     if not any(direction.values()):
         blocks.append(("p", "The direction file has not been filled in."))
     else:
+        written = one_line(direction["lead_bets_as_written"])
+        turns = (", ".join(direction["lead_bets"]) if direction["lead_bets"] else
+                 f"cannot be read as a list of bet ids, so main bets come first: {written}" if written else
+                 "(not set: main bets first)")
         blocks.append(("ul", [f"**Main bet:** {direction['main'] or '(none named)'}",
+                              f"**Lead sessions go to:** {turns}",
                               f"**Next review due:** {direction['review_due'] or '(not set)'}",
                               f"**Current obstacle:** {direction['obstacle'] or '(not stated)'}"]))
 
@@ -768,6 +783,8 @@ def runner_blocks(data):
         return [("p", "No runner is set up here: roles are started by hand.")]
     if runner["settings"] is None:
         line = "**board/runner.json cannot be read.**"
+    elif runner["damaged"]:
+        line = "The runner **starts nothing**: one of its records cannot be read; see Needs you."
     elif state["halted"]:
         line = "The runner has **stopped**; see Needs you."
     elif settings.get("enabled") is True:

@@ -236,7 +236,18 @@ cannot make that record late. It does not start the lead on a closed bet,
 because a closed bet is not in the queue. It ends a session at its time
 limit. It stops altogether when a session changes a prompt, a tool or a
 settings file. It knows which role was running, so a commit that names
-another role is reported.
+another role is reported. It gives a session no more minutes than the
+day has left. It tells the lead which one bet a session is for, from a
+line the direction review writes, so where the lead's time goes no longer
+rests on the lead reading prose.
+
+**It keeps hold of what it starts.** The worst thing a runner can do is
+start a second session while the first is still at work, or forget a run
+that happened. So the session is ended before the lock is given up,
+whatever went wrong in between. A run is marked as unfinished before it
+starts and the mark comes off only when everything about it has been
+written down; a pass that meets the mark stops. And a record that cannot
+be read is treated as holding a stop, not as empty.
 
 **It must not loop.** A session can fail, be cut off or decline its task
 in ways no script can list in advance. So the runner does not try to
@@ -348,7 +359,19 @@ What is checked, and how far to trust it.
   runs the changed file. Run from a checkout outside the project, it
   compares the install with the checkout before every pass.
 - Its own records under `board/metrics/` are ordinary files that a role
-  with a shell could change, the record of a stop among them.
+  with a shell could change, the record of a stop among them. A record
+  that is damaged stops the runner; one that is removed, or changed into
+  something that still reads well, does not.
+- One line of the record of runs that cannot be read is enough to stop
+  everything until a person repairs it. That is on purpose, and it means
+  a write cut off at the wrong moment needs a person.
+- A run started by hand is outside the day's allowance. Its minutes are
+  counted afterwards.
+- The turn among the lead's bets is counted from the sessions logged on
+  the board, so it jumps when a bet is moved to the retired ones.
+- Ending one session without ending a runner that loops uses a signal
+  that only some systems have. Elsewhere `stop --now` ends the runner
+  with the session.
 - "Got nowhere" means: still due, and no commit. A session that commits
   something useless every time is not caught by that rule, only by the
   daily allowance and the drift check.

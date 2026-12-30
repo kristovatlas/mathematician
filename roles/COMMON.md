@@ -21,7 +21,9 @@ wherever they are run from.
 2. Run `python3 ./tools/models.py get <your role>`. The human chose which
    model holds each role. If you know that you are a different model, write
    `board/inbox/ALERT-<date>-wrong-model.md` saying which model you are, and
-   stop.
+   stop. If your instructions say you were started with a profile, add
+   `--profile <its name>` to that command: a profile can name another
+   model, and that one is then the model you should be.
 3. Before you change anything, run
    `python3 ./tools/check_writes.py --role <your role> --begin`. It records
    which files already differ from the last commit. Those are work in

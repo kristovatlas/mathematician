@@ -19,29 +19,32 @@ stateDiagram-v2
 
     state "Not ready" as NotReady
     state "Ready, nothing scheduled" as Ready
-    state "Watching" as Watching
-    state "Running" as Running
+    state "Runner off: watching only" as Watching
+    state "Runner on: autopilot" as Running
     state "Stopped" as Stopped
     state "Finished" as Finished
 
     [*] --> NotReady: 1 install
     NotReady --> Ready: 2 models and a way to reach you
     Ready --> Watching: 3 board filled in, pass scheduled
-    Watching --> Running: 4 launchers set, runner switched on
-    Running --> Watching: 5 runner switched off
+    Watching --> Running: 4 you switch the runner on
+    Running --> Watching: 5 you switch it off
     Running --> Stopped: 6 the runner stops, or you stop it
     Stopped --> Running: 7 resume
     Running --> Finished: 8 every obligation discharged
     Finished --> [*]
 
     note right of Watching
+        This is how an install begins.
         Every few minutes a pass runs the guard,
         tells you what waits for you and rewrites
-        the status page. You start the roles by hand.
+        the status page. It starts no role.
+        A role runs only when you start it.
     end note
     note right of Running
-        Each pass also starts the first role that
-        is due, one session at a time. See diagram 2.
+        Each pass does the same, and then
+        starts the first role that is due.
+        One session at a time. See diagram 2.
     end note
 ```
 
@@ -50,9 +53,9 @@ stateDiagram-v2
 | 1 | Install | You | `install.py` copies `roles/`, `tools/` and `board/` into a directory of the project and writes `SOURCE.json`. It reports `NOT READY` until step 2 is done. |
 | 2 | Choose | You | Every role gets a model (`models.py`). A way to reach you is chosen and tried (`notify.py setup`, `notify.py test`). Both can be given to `install.py` in step 1. |
 | 3 | Fill in and schedule | You | Fill in `GOAL.md`, `RULES.md`, `OBLIGATIONS.md` and `guard.json`. Write the first bet, and sign it if it is a main bet. Schedule `run.py once` every few minutes. |
-| 4 | Switch on | You | Add launchers to `board/runner.json`, say which launcher starts which role (`models.py set --command`), and set `"enabled": true`. A role with no launcher stays yours to start. |
+| 4 | Switch on | You | Add launchers to `board/runner.json`, say which launcher starts which role (`models.py set --command`), and set `"enabled": true`. From here the runner starts the roles and you do not. A role you give no launcher stays yours to start, so you can hand the roles over one at a time. |
 | 5 | Switch off | You | Set `"enabled": false`. The passes go on watching. |
-| 6 | Stop | A script, or you | The runner stops itself when a session changed the harness's own files, when a session is still running whose runner is gone, or when the installed prompts and tools differ from the checkout it is run from. You stop it with `run.py stop`. Either way the status page says so and a message reaches you. |
+| 6 | Stop | A script, or you | The runner stops itself when a session changed the harness's own files or its changes could not be checked, when a run was not recorded to its end, when a session is still running whose runner is gone, or when the installed prompts and tools differ from the checkout it is run from. You stop it with `run.py stop`. Either way the status page says so and a message reaches you. |
 | 7 | Resume | You | `run.py resume`, once you have looked at why it stopped. |
 | 8 | Finish | You | Also possible from Watching, with the roles started by hand. The obligations file says the problem is solved when every item in it is discharged by a verified row of the ledger. No script declares that. The direction review keeps that file, the verifier keeps the ledger, and ending the project is your decision. |
 
@@ -83,33 +86,42 @@ flowchart TD
     I -->|"yes"| H["Run the guard, tell you what waits,<br/>rewrite the status page"]
     H --> E{"Runner<br/>switched on?"}
     E -->|"no"| X2(["End. No role is started."])
-    E -->|"yes"| S{"Settings and<br/>election usable?"}
+    E -->|"yes"| D{"Can the runner read<br/>its own records?"}
+    D -->|"no"| X8(["Tell you which one.<br/>Start nothing."])
+    D -->|"yes"| S{"Settings and<br/>election usable?"}
     S -->|"no"| X3(["Tell you what to repair.<br/>Start nothing."])
     S -->|"yes"| L{"Is a session<br/>running?"}
     L -->|"yes, under another pass"| X4(["End. One session at a time."])
     L -->|"yes, and its runner is gone"| HALT(["Stop the runner<br/>and tell you"])
-    L -->|"no"| V{"Run from a checkout:<br/>does the install match it?"}
+    L -->|"no"| U{"Was the run before this one<br/>recorded to its end?"}
+    U -->|"no"| HALT
+    U -->|"yes"| V{"Run from a checkout:<br/>does the install match it?"}
     V -->|"no"| HALT
     V -->|"yes, or not run from one"| ST{"Runner<br/>stopped?"}
     ST -->|"yes"| X5(["Say so. Start nothing."])
     ST -->|"no"| Q["Ask the queue which roles are due.<br/>Take the first that may start."]
     Q -->|"none"| X6(["End. Nothing to start."])
-    Q -->|"one"| B["Record how the files stand.<br/>Build the prompt."]
+    Q -->|"one"| B["Mark the run as unfinished.<br/>Record how the files stand. Build the prompt."]
     B --> R[["Session: the role's model works<br/>until it ends or its time is up"]]
     R --> C["Check from outside: the lane, the new commits,<br/>the branch, the harness's own files"]
-    C --> W["Write the run record.<br/>Work out waits and holds."]
+    C --> W["Write the run record. Work out waits and holds.<br/>Take the mark away."]
     W --> H2["Run the guard, tell you what waits,<br/>rewrite the status page"]
     H2 --> X7(["End"])
 ```
 
-The queue lists roles in this order: resource manager, drift check,
-direction review, verifier, obstruction finder, the others by name, and
-the lead last. So a lead session is followed by its drift check before
-the next lead session. A due role may start only if all of these hold:
+The runner is off until you switch it on, and then it works through the
+roles one session at a time. The queue is worked out again from the board
+on every pass; nothing is stored. Roles are taken in this order: resource
+manager, drift check, direction review, verifier, obstruction finder, the
+others by name, and the lead last. So a lead session is followed by its
+drift check before the next lead session. A due role may start only if all of these hold:
 
 - it has a launcher (a role without one is started by hand);
-- it is not held back, and not waiting after a run that got nowhere;
-- the day's allowance of the project, and its own, is not used up;
+- it is not held back, by you or by the runner, and not waiting after a
+  run that got nowhere;
+- the day's allowance of the project, and its own, is not used up and has
+  at least `least_minutes` left. The session gets no more minutes than
+  are left;
 - the guard reports no machine alert, or the role is the resource manager;
 - its launcher is not waiting after a usage limit, or the role has a
   profile called `fallback` to go on with.
@@ -220,8 +232,10 @@ reaches you as a message. When each role is due is in the table of roles
 in the [README](../README.md#the-roles); `status.py queue` prints who is
 due now and why.
 
-The loop in the middle is the one that matters most. The lead works a
-session and logs it. The drift check reads what was done against the
+The loop in the middle is the one that matters most. A lead session is
+for one bet. The direction review writes the bets on the line `Lead
+sessions go to` in `DIRECTION.md`, in turn, and the runner tells the lead
+which one this session is for. The lead works the session and logs it. The drift check reads what was done against the
 card. A result counts only once the verifier has entered it in the ledger
 as verified, and a result the verifier did not accept is not built on.
 
@@ -254,6 +268,9 @@ row holds the role back for a day and you are told. After that day one
 more such run holds it again. A commit, or the role no longer being due,
 clears the count. The numbers are settings in `board/runner.json`.
 
+You can hold a role back yourself with `run.py stop ROLE`. That hold has
+no end and nothing a session does lifts it: only `run.py resume ROLE`.
+
 | How the session ended | What follows |
 |---|---|
 | It ended by itself, well or with an error | The rule above |
@@ -264,7 +281,8 @@ clears the count. The numbers are settings in `board/runner.json`.
 
 Whatever the ending, the runner then checks the files and the new commits
 against the role's lane and writes one line about the run. A session that
-changed the harness's own files stops the runner (step 6 in diagram 1).
+changed the harness's own files stops the runner (step 6 in diagram 1),
+and so does a run that could not be checked or written down.
 
 ## What the diagrams do not show
 

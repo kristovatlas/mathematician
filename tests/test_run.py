@@ -386,8 +386,13 @@ class LimitsTest(Base):
         self.assertIn("the project's allowance is used up: 50 of 50 minutes", self.once(now=self.now)[1])
         self.settings(day={"minutes": 51, "tokens": 9000})
         self.assertIn("the project's allowance is used up: 9000 of 9000 tokens", self.once(now=self.now)[1])
-        self.settings(day={"minutes": 51, "tokens": 9001})
+        self.settings(day={"minutes": 51, "tokens": 9001})      # one minute is left, and that is no session
+        self.assertIn("the project's allowance has 1 minutes left in these 24 hours, too few for a session "
+                      "(\"least_minutes\" is 5)", self.once(now=self.now)[1])
+        self.settings(day={"minutes": 51, "tokens": 9001}, least_minutes=1)
         self.assertIn("run: starting verifier", self.once(now=self.now)[1])
+        self.assertIn("You have 1 minutes.", self.calls()[0]["stdin"])
+        self.assertEqual(self.runs()[-1]["allowed_minutes"], 1)
 
     def test_positive_control_tokens_are_taken_from_what_the_tool_printed(self):
         self.note()
@@ -882,7 +887,7 @@ class SettingsTest(Base):
         lines = []
         self.assertEqual(run.check(self.harness, out=lines.append), 0)
         said = "\n".join(lines)
-        self.assertIn("the runner is enabled; in the last 24 hours it started 0 sessions that ran 0 minutes", said)
+        self.assertIn("the runner is enabled; in the last 24 hours it started 0 sessions and 0 minutes were run", said)
         self.assertIn("next: verifier on Checker 2 through 'stand-in', for at most 60 minutes: 1 note waiting", said)
         self.assertIn("not started: briefer: it has no launcher and is started by hand", said)
         self.assertEqual((self.calls(), self.runs()), ([], []))
@@ -1102,3 +1107,496 @@ class PassWorkTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewTest(Base):
+    """Each case here was first reported by a review of the runner and written to fail before the repair."""
+
+    def spawned(self):
+        """Patch note_lock so that recording the session's process group fails as a full disk would."""
+        seen = {}
+        real = run.note_lock
+
+        def failing(handle, entry):
+            if "session" in entry:
+                seen["pid"] = entry["session"]
+                raise OSError(28, "No space left on device")
+            return real(handle, entry)
+
+        return seen, mock.patch.object(run, "note_lock", failing)
+
+    def test_positive_control_a_session_that_cannot_be_recorded_is_ended_before_the_lock_is_given_up(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"sleep": 60}]})
+        seen, patch = self.spawned()
+        self.addCleanup(lambda: seen.get("pid") and run.group_alive(seen["pid"]) and os.killpg(seen["pid"], signal.SIGKILL))
+        with patch, mock.patch.object(run, "GRACE_SECONDS", 5):
+            code, said = self.once()
+        self.assertIn("pid", seen, said)
+        self.assertFalse(run.group_alive(seen["pid"]), "the session is still running after the pass gave up the lock")
+        (record,) = self.runs()
+        self.assertEqual(record["outcome"], "failed")
+        self.assertTrue(any("could not record" in note for note in record["notes"]), record["notes"])
+
+    def test_positive_control_a_session_gets_no_more_minutes_than_the_day_has_left(self):
+        self.note()
+        self.commit("a note")
+        argv = self.launcher()["argv"] + ["--minutes", "{minutes}"]
+        self.settings(launchers={"stand-in": self.launcher(argv=argv)}, day={"minutes": 480},
+                      roles={"verifier": {"minutes": 240}})
+        began = self.now - 470 * 60 - 600
+        runrecord.append(self.harness, {"role": "lead", "start": began, "end": began + 470 * 60, "minutes": 470,
+                                        "outcome": "ok"})
+        given = {}
+        real = run.launch
+
+        def watched(argv, stdin_path, log_path, cwd, env, limit_seconds, began=None):
+            given["seconds"] = limit_seconds
+            return real(argv, stdin_path, log_path, cwd, env, limit_seconds, began=began)
+
+        with mock.patch.object(run, "launch", watched):
+            self.once(now=self.now)
+        (call,) = self.calls()
+        self.assertIn("You have 10 minutes.", call["stdin"])
+        self.assertEqual(call["argv"][-2:], ["--minutes", "10"])
+        self.assertAlmostEqual(given["seconds"], 600, delta=1)
+
+    def test_a_role_s_own_minutes_for_the_day_cut_the_session_too(self):
+        self.note()
+        self.commit("a note")
+        self.settings(roles={"verifier": {"minutes": 240, "day": {"minutes": 100}}})
+        began = self.now - 3 * 3600
+        runrecord.append(self.harness, {"role": "verifier", "start": began, "end": began + 80 * 60, "minutes": 80,
+                                        "outcome": "ok"})
+        self.once(now=self.now)
+        self.assertIn("You have 20 minutes.", self.calls()[0]["stdin"])
+
+    def test_positive_control_minutes_count_by_when_they_were_run_not_by_when_the_session_began(self):
+        began = self.now - runrecord.DAY - 60
+        runs = [{"role": "lead", "start": began, "end": began + 3600, "minutes": 60, "outcome": "ok", "tokens": 7}]
+        total = runrecord.spent(runs, self.now)
+        self.assertAlmostEqual(total["minutes"], 59, places=3)
+        self.assertEqual((total["sessions"], total["tokens"]), (0, 7))      # it began before the day, and ended in it
+        self.note()
+        self.commit("a note")
+        self.settings(day={"minutes": 59})
+        runrecord.append(self.harness, runs[0])
+        code, said = self.once(now=self.now)
+        self.assertIn("the project's allowance is used up: 59 of 59 minutes", said)
+        self.assertEqual(self.calls(), [])
+
+    def stop_during(self, then):
+        """The human runs "stop verifier" while the verifier's session is running."""
+        stop = [sys.executable, str(ROOT / "tools" / "run.py"), "stop", "verifier", "--harness", str(self.harness)]
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"run": stop}] + then})
+        self.once(now=self.now)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_positive_control_a_hold_made_by_hand_outlasts_a_session_that_commits(self):
+        self.stop_during(self.handles_note())
+        self.note("verify-2030-01-02-r2.md")
+        self.commit("another note")
+        code, said = self.once(now=self.now + 60)
+        self.assertIn("verifier is due and was not started: held back: held back by hand", said)
+        self.assertEqual(len(self.calls()), 1)
+        run.resume(self.harness, "verifier", out=lambda line: None)
+        self.assertIn("run: starting verifier", self.once(now=self.now + 120)[1])
+
+    def test_positive_control_a_hold_made_by_hand_outlasts_a_session_that_got_nowhere(self):
+        self.stop_during([])
+        for minutes in (1, 16, 31, 25 * 60, 49 * 60):
+            code, said = self.once(now=self.now + minutes * 60)
+            self.assertIn("held back: held back by hand", said)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(runrecord.held(self.state(), self.now + 10 ** 9)["verifier"], ("held back by hand", None))
+
+    def test_positive_control_ending_one_session_does_not_end_a_runner_that_loops(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"sleep": 120}]})
+        tool = [sys.executable, str(ROOT / "tools" / "run.py")]
+        loop = subprocess.Popen(tool + ["loop", "--every", "1", "--harness", str(self.harness)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + 30
+            while time.time() < deadline and not isinstance(run.holder(self.harness).get("session"), int):
+                time.sleep(0.1)
+            session = run.holder(self.harness)["session"]
+            subprocess.run(tool + ["stop", "verifier", "--now", "--harness", str(self.harness)], check=True,
+                           capture_output=True)
+            deadline = time.time() + 30
+            while time.time() < deadline and not self.runs():
+                time.sleep(0.1)
+            self.assertEqual([entry["outcome"] for entry in self.runs()], ["stopped"])
+            self.assertFalse(run.group_alive(session))
+            time.sleep(3)                                   # two more passes
+            self.assertIsNone(loop.poll(), "the runner that loops ended with the session")
+            self.assertEqual(len(self.calls()), 1)          # and the role that was held is not started again
+            loop.terminate()                                # asked from outside, the runner itself does end
+            self.assertEqual(loop.wait(timeout=30), 0)
+        finally:
+            if loop.poll() is None:
+                loop.kill()
+
+    def changes_a_setting(self):
+        return [{"write": "harness/board/guard.json", "text": "\n"}] + self.handles_note()
+
+    def test_positive_control_a_run_started_by_hand_that_changes_a_setting_stops_the_runner(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.changes_a_setting()})
+        run.start(self.harness, "verifier", out=lambda line: None)
+        self.assertEqual(self.runs()[0]["own_files_changed"], ["board/guard.json"])
+        self.note("verify-2030-01-02-r2.md")
+        self.commit("another note")
+        code, said = self.once()
+        self.assertIn("run: the runner has stopped: the session of verifier", said)
+        self.assertIn("changed the harness's own files: board/guard.json", said)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_positive_control_a_run_that_cannot_be_written_down_keeps_its_result_and_stops_the_runner(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.changes_a_setting()})
+        real, failed = runrecord.append, []
+
+        def full_once(harness, entry):
+            if not failed:
+                failed.append(entry)
+                raise OSError(28, "No space left on device")
+            return real(harness, entry)
+
+        with mock.patch.object(run.runrecord, "append", full_once):
+            code, said = self.once()
+        self.assertIn("verifier ended: ok", said)
+        self.assertIn("1 commit", said)
+        self.assertEqual(failed[0]["own_files_changed"], ["board/guard.json"])
+        halted = self.state()["halted"]["why"]
+        self.assertIn("changed the harness's own files: board/guard.json", halted)
+        self.note("verify-2030-01-02-r2.md")
+        self.commit("another note")
+        self.assertIn("run: the runner has stopped", self.once()[1])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_positive_control_a_record_of_what_is_held_back_that_cannot_be_read_starts_nothing(self):
+        self.note()
+        self.commit("a note")
+        run.stop(self.harness, out=lambda line: None)
+        path = runrecord.state_path(self.harness)
+        for damaged in ("{", "[]", '{"halted": "yes"}', '{"roles": []}'):
+            with self.subTest(damaged=damaged):
+                path.write_text(damaged)
+                code, said = self.once()
+                self.assertEqual(code, 1, said)
+                self.assertIn("run: NOT READY:", said)
+                self.assertIn("runner-state.json", said)
+                self.assertEqual(self.calls(), [])
+                self.assertEqual(path.read_text(), damaged)    # and it is not written over
+        path.unlink()
+        path.mkdir()                                            # cannot be read at all, whoever runs the test
+        code, said = self.once()
+        self.assertEqual((code, self.calls()), (1, []))
+        path.rmdir()
+        self.assertIn("run: starting verifier", self.once()[1])    # removed by the human: nothing is held any more
+
+    def test_positive_control_a_record_of_runs_that_cannot_be_read_starts_nothing(self):
+        self.note()
+        self.commit("a note")
+        self.settings(day={"sessions": 1})
+        self.plan({"verifier": self.handles_note()})
+        self.once()
+        self.assertEqual(len(self.calls()), 1)
+        self.note("verify-2030-01-02-r2.md")
+        self.commit("another note")
+        path = runrecord.runs_path(self.harness)
+        kept = path.read_text()
+        path.write_text(kept + "{ this line was cut off\n")
+        code, said = self.once()
+        self.assertEqual(code, 1, said)
+        self.assertIn("runs.jsonl", said)
+        self.assertEqual(len(self.calls()), 1)
+        path.write_text(kept)
+        if os.geteuid() != 0:                                   # a file that can be added to and not read
+            path.chmod(0o200)
+            try:
+                code, said = self.once()
+            finally:
+                path.chmod(0o600)
+            self.assertEqual(code, 1, said)
+            self.assertEqual(len(self.calls()), 1)
+        self.assertIn("the project's allowance is used up: 1 of 1 sessions", self.once()[1])
+
+    def test_positive_control_the_lead_is_not_started_for_a_note_while_no_bet_is_open(self):
+        self.add_bet("b1", kind="main")                         # active, and not signed: closed for work
+        (self.board / "inbox" / "verdict-2030-01-01-r1.md").write_text("R1 was not accepted\n")
+        self.commit("a main bet that nobody signed, and a verdict for the lead")
+        self.assertFalse(status.gather(self.harness)["bets"][0]["open"])
+        code, said = self.once()
+        self.assertEqual(self.calls(), [], said)
+        self.assertNotIn("lead", [role for role, _ in status.queue(status.gather(self.harness))])
+
+    def test_positive_control_a_run_on_the_other_model_is_told_how_to_look_itself_up(self):
+        self.elect({"verifier": {"command": "stand-in", "profiles": {"fallback": {"model": "Other 1"}}}})
+        self.settings(launchers={"stand-in": self.launcher(refused="cannot help with that")})
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"print": "I cannot help with that"}]})
+        self.once(now=self.now)
+        self.once(now=self.now + 60)
+        first, second = self.calls()
+        self.assertEqual(second["argv"][:2], ["--model", "Other 1"])
+        self.assertIn("models.py get verifier --profile fallback", second["stdin"])
+        self.assertNotIn("--profile", first["stdin"].split("==== roles/COMMON.md")[0])
+
+    def test_positive_control_settings_of_the_wrong_kind_are_reported_and_never_end_the_pass_with_an_error(self):
+        self.note()
+        self.commit("a note")
+        wrong = (True, 0, -1, 1.5, "x", "", [], ["x"], {}, {"x": 1}, None)
+        tried = 0
+        here = os.getcwd()
+        before = set(os.listdir(here))
+        for key in sorted(run.DEFAULTS):
+            for value in wrong:
+                with self.subTest(key=key, value=value):
+                    self.settings(**{key: value})
+                    code, said = self.once()                    # whatever it says, it says it and ends
+                    self.assertIn(code, (0, 1))
+                    tried += 1
+        for field in sorted(run.LAUNCHER_KEYS):
+            for value in wrong:
+                with self.subTest(field=field, value=value):
+                    self.settings(launchers={"stand-in": dict(self.launcher(), **{field: value})})
+                    self.assertIn(self.once()[0], (0, 1))
+                    tried += 1
+        self.assertGreater(tried, 150)
+        self.assertEqual([entry for entry in os.listdir(here) if entry not in before], [],
+                         "a pass with odd settings left a file where it was started")
+        self.settings(status_html="page.html")
+        self.assertIn("status_html: must be a full path", self.once()[1])
+        self.settings(status_html=True)
+        code, said = self.once()
+        self.assertEqual(code, 1)
+        self.assertIn("run: NOT READY: board/runner.json: status_html: must be text", said)
+        self.assertTrue(self.state()["not_ready"])
+        self.settings(launchers={"stand-in": {"argv": ["git", "{model}"], "env": {"PATH": True}}})
+        code, said = self.once()
+        self.assertIn("env must be an object of names and text values", said)
+        self.assertTrue(self.state()["not_ready"])
+
+    # ---- what the repairs added
+
+    def direction(self, turns):
+        path = self.board / "DIRECTION.md"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("Lead sessions go to:", text)             # the template has the line
+        lines = [f"Lead sessions go to: {turns}" if line.startswith("Lead sessions go to:") else line
+                 for line in text.splitlines()]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def lead_only(self):
+        self.elect({"lead": {"command": "stand-in", "profiles": {"deep": {"model": "Lead 9"}}}})
+
+    def test_positive_control_a_lead_session_is_for_one_bet_and_the_direction_says_whose_turn_it_is(self):
+        self.lead_only()
+        self.add_bet("b1", kind="small", more="\nLead profile: deep\n")
+        self.add_bet("s2", kind="small")
+        self.direction("b1, s2, s2")
+        self.commit("two small bets and the turns")
+        data = status.gather(self.harness)
+        self.assertEqual(data["direction"]["lead_bets"], ["b1", "s2", "s2"])
+        self.assertEqual(run.bet_for_lead(data)["id"], "b1")    # no session logged yet: the first turn
+        self.plan({"lead": self.logs_a_session("b1")})
+        code, said = self.once(now=self.now)
+        (call,) = self.calls()
+        self.assertIn("This session is for bet b1. Work on that bet and on no other.", call["stdin"])
+        self.assertEqual(call["argv"][:2], ["--model", "Lead 9"])       # the profile on that bet's card
+        self.assertIn("models.py get lead --profile deep", call["stdin"])
+        self.assertEqual(self.runs()[0]["bet"], "b1")
+        # one session is logged now, so the turn has moved on to s2, whose card names no profile
+        self.assertEqual(run.bet_for_lead(status.gather(self.harness))["id"], "s2")
+        self.plan({"lead": self.logs_a_session("s2")})
+        self.once(now=self.now + 60)
+        second = self.calls()[1]
+        self.assertIn("This session is for bet s2.", second["stdin"])
+        self.assertEqual(second["argv"][:2], ["--model", "Checker 2"])
+        self.assertEqual(self.runs()[1]["bet"], "s2")
+
+    def test_a_bet_on_the_list_that_is_not_open_is_passed_over_and_no_list_means_main_bets_first(self):
+        self.lead_only()
+        self.add_bet("a9", kind="small")
+        main = self.add_bet("b1", kind="main")
+        self.direction("zz, b1, a9")
+        self.commit("bets")
+        data = status.gather(self.harness)
+        self.assertEqual(run.bet_for_lead(data)["id"], "a9")    # zz is no bet and b1 is not signed
+        subprocess.run([sys.executable, str(self.harness / "tools" / "bets.py"), "sign", "b1", "--by", "A Person"],
+                       check=True, capture_output=True)
+        self.assertEqual(run.bet_for_lead(status.gather(self.harness))["id"], "b1")
+        self.direction("")
+        self.assertEqual(status.gather(self.harness)["direction"]["lead_bets"], [])
+        self.assertEqual(run.bet_for_lead(status.gather(self.harness))["id"], "b1")     # main before small
+        self.direction("b1 and then (s2)")                      # not a list of ids: it is not used
+        self.assertEqual(status.gather(self.harness)["direction"]["lead_bets"], [])
+        self.assertIn("**Lead sessions go to:** cannot be read as a list of bet ids, so main bets come first: "
+                      "b1 and then (s2)", status.to_markdown(status.build(status.gather(self.harness))))
+        (main / "card.md").write_text(CARD.format(id="b1", status="paused", kind="main", more=""))
+        (self.board / "bets" / "a9" / "card.md").write_text(CARD.format(id="a9", status="paused", kind="small", more=""))
+        self.assertIsNone(run.bet_for_lead(status.gather(self.harness)))
+
+    def test_positive_control_a_run_that_was_not_recorded_to_its_end_stops_the_next_pass(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+        real = runrecord.change_state
+        seen = {"n": 0}
+
+        def full_after_the_session(harness, change):
+            seen["n"] += 1
+            if seen["n"] >= 2:                                  # the mark is written; nothing after it can be
+                raise OSError(28, "No space left on device")
+            return real(harness, change)
+
+        with mock.patch.object(run.runrecord, "change_state", full_after_the_session):
+            code, said = self.once()
+        self.assertIn("what this run means for the next ones could not be written down", said)
+        self.assertEqual(self.state()["pending"]["role"], "verifier")
+        self.note("verify-2030-01-02-r2.md")
+        self.commit("another note")
+        code, said = self.once()
+        self.assertIn("run: the runner has stopped: the run of verifier that began", said)
+        self.assertIn("was not recorded to its end", said)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("was not recorded to its end", self.state()["halted"]["why"])
+        lines = []
+        self.assertEqual(run.start(self.harness, "verifier", out=lines.append), 1)
+        self.assertIn("nothing was started: the run of verifier", lines[0])
+        self.assertEqual(len(self.calls()), 1)
+        run.resume(self.harness, out=lambda line: None)
+        self.assertIsNone(self.state()["pending"])
+        self.assertIn("run: starting verifier", self.once()[1])
+
+    def test_a_stop_that_cannot_be_written_down_still_holds_for_the_pass_that_found_it(self):
+        self.note()
+        self.commit("a note")
+        runrecord.change_state(self.harness, lambda state: state.update(
+            pending={"ts": self.now - 60, "role": "lead", "by": "runner"}))
+
+        def full(harness, change):
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(run.runrecord, "change_state", full):
+            code, said = self.once()
+        self.assertIn("the stop could not be written down", said)
+        self.assertIn("run: the runner has stopped: the run of lead", said)
+        self.assertEqual(self.calls(), [])
+
+    def test_positive_control_a_session_whose_changes_cannot_be_checked_stops_the_runner(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+        real, calls = run.own_files, []
+
+        def second_fails(harness, names=run.OWN):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError(5, "Input/output error")
+            return real(harness, names)
+
+        with mock.patch.object(run, "own_files", second_fails):
+            code, said = self.once()
+        record = self.runs()[0]
+        self.assertEqual(record["own_files_changed"], ["(could not be checked)"])
+        self.assertTrue(any("what the session changed could not be checked" in note for note in record["notes"]))
+        self.assertIn("changed the harness's own files: (could not be checked)", self.state()["halted"]["why"])
+
+    def test_positive_control_an_error_of_the_runner_s_own_during_a_session_ends_the_session(self):
+        class Flaky(subprocess.Popen):
+            def wait(self, timeout=None):
+                if timeout == 0.5 and not getattr(self, "failed_once", False):
+                    self.failed_once = True
+                    Flaky.pid_seen = self.pid
+                    raise OSError(5, "Input/output error")
+                return super().wait(timeout)
+
+        log = Path(self.tmp.name) / "one.log"
+        with mock.patch.object(run.subprocess, "Popen", Flaky), mock.patch.object(run, "GRACE_SECONDS", 5):
+            code, how = run.launch([sys.executable, "-c", "import time; time.sleep(60)"], None, log,
+                                   self.tmp.name, dict(os.environ), 60)
+        self.assertTrue(how.startswith("cut off: "), how)
+        self.assertFalse(run.group_alive(Flaky.pid_seen))
+
+    def test_commands_given_by_hand_say_so_when_the_record_cannot_be_used(self):
+        runrecord.state_path(self.harness).parent.mkdir(parents=True, exist_ok=True)
+        runrecord.state_path(self.harness).write_text("{")
+        for command in (lambda out: run.stop(self.harness, out=out), lambda out: run.stop(self.harness, "lead", out=out),
+                        lambda out: run.resume(self.harness, out=out)):
+            lines = []
+            command(lines.append)
+            self.assertIn("runner-state.json cannot be used", lines[0])
+        self.assertEqual(run.resume(self.harness, out=lambda line: None), 1)
+        self.assertEqual(runrecord.state_path(self.harness).read_text(), "{")
+        lines = []
+        self.assertEqual(run.check(self.harness, out=lines.append), 1)
+        self.assertTrue(any("NOT READY" in line and "runner-state.json" in line for line in lines), lines)
+        self.assertEqual(run.start(self.harness, "verifier", out=lambda line: None), 1)
+        self.assertEqual(self.calls(), [])
+
+    def test_positive_control_a_damaged_record_reaches_the_human_and_the_status_page(self):
+        runrecord.state_path(self.harness).parent.mkdir(parents=True, exist_ok=True)
+        runrecord.state_path(self.harness).write_text("{")
+        kinds = {key: kind for key, kind, _ in notify.waiting(self.harness)}
+        self.assertEqual(kinds.get("runner:damaged"), "record to repair")
+        page = status.to_markdown(status.build(status.gather(self.harness)))
+        self.assertIn("**A record of the runner cannot be read,** and it starts nothing until it can", page)
+        self.assertIn("The runner **starts nothing**: one of its records cannot be read", page)
+        self.once()
+        self.assertIn("record to repair", self.sink.read_text(encoding="utf-8"))
+        runrecord.state_path(self.harness).unlink()
+        self.assertNotIn("runner:damaged", {key for key, _, _ in notify.waiting(self.harness)})
+
+    def test_a_run_started_by_hand_counts_for_no_wait_and_no_hold(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"exit": 3}]})
+        self.settings(strikes=1)
+        self.assertEqual(run.start(self.harness, "verifier", out=lambda line: None), 1)
+        self.assertEqual(self.state()["roles"].get("verifier", {}), {})
+        self.assertIsNone(self.state()["pending"])
+        self.plan({"verifier": self.handles_note()})
+        self.assertIn("run: starting verifier", self.once()[1])
+
+    def test_positive_control_a_run_that_cannot_be_written_down_stops_the_runner_by_that_alone(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+
+        def full(harness, entry):
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(run.runrecord, "append", full):
+            code, said = self.once()
+        self.assertIn("verifier ended: ok", said)
+        why = self.state()["halted"]["why"]
+        self.assertIn("could not be written to the record of runs", why)
+        self.assertIn("so the day's allowance does not count it", why)
+        self.assertEqual(self.runs(), [])
+
+    def test_what_a_day_holds_leaves_out_runs_dated_in_the_future_and_copes_with_a_run_that_has_no_end(self):
+        runs = [{"role": "lead", "start": self.now + 600, "end": self.now + 1200, "minutes": 10, "tokens": 5},
+                {"role": "lead", "start": self.now - 1200, "minutes": 10, "tokens": 3}]
+        total = runrecord.spent(runs, self.now)
+        self.assertEqual((total["sessions"], total["tokens"]), (1, 3))
+        self.assertAlmostEqual(total["minutes"], 10, places=6)
+
+    def test_check_names_the_bet_and_the_minutes_the_next_session_would_have(self):
+        self.lead_only()
+        self.add_bet("s2", kind="small")
+        self.commit("a bet")
+        self.settings(day={"minutes": 30}, least_minutes=1)
+        lines = []
+        run.check(self.harness, out=lines.append)
+        self.assertTrue(any(line.startswith("next: lead on Checker 2, for bet s2 through 'stand-in', for at most "
+                                            "30 minutes") for line in lines), lines)

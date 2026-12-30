@@ -61,7 +61,11 @@ succeeds completely, how much closer is the problem to solved?**
 6. **Write the result.** Update `OBLIGATIONS.md` and `DIRECTION.md`: the
    main bet, the small bets, which bet the next lead sessions go to, the
    current obstacle stated so that someone from another field could
-   recognise it, and the date the next review is due as YYYY-MM-DD.
+   recognise it, and the date the next review is due as YYYY-MM-DD. Where
+   lead sessions go is one line of bet ids taken in turn, `Lead sessions
+   go to: b1, b1, b1, s2`: a bet named twice gets two turns, and a bet
+   that is not open is passed over. The runner names the lead its bet from
+   that line, so write the split you decided there and not only in prose.
 
 ## Rules of this role
 

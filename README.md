@@ -202,8 +202,8 @@ and lists commits that changed the harness without naming a role.
    `harness/board/guard.json`. As installed it watches only the project's
    own disk and repository.
 3. Write the first bet: copy all of `harness/board/bets/TEMPLATE/` and
-   fill in the card. Name it in `DIRECTION.md`. Sign it when you agree
-   with it:
+   fill in the card. Name it in `DIRECTION.md`, and on its line `Lead
+   sessions go to`. Sign it when you agree with it:
 
        python3 harness/tools/bets.py sign b1 --by "Your Name"
 
@@ -269,10 +269,14 @@ start. So the runner can take over one role at a time: the checking roles
 first, say, while you still start the lead yourself.
 
     python3 harness/tools/run.py check          what the next pass would do; starts nothing
-    python3 harness/tools/run.py start verifier  run one role now
+    python3 harness/tools/run.py start verifier  run one role now, outside the day's allowance
     python3 harness/tools/run.py stop            start nothing more until "resume"; --now also ends the session
-    python3 harness/tools/run.py stop lead       hold one role back
+    python3 harness/tools/run.py stop lead       hold one role back until "resume lead"
     python3 harness/tools/run.py resume
+
+A hold you make with `stop` is yours: no session that ends meanwhile lifts
+it. `stop --now` ends the session that is running and nothing else, so a
+runner started with `loop` goes on with its passes.
 
 What the runner holds to, from outside any model:
 
@@ -280,7 +284,14 @@ What the runner holds to, from outside any model:
   started. A computation that should outlive the session goes through
   `job.py --detach`, which the runner leaves alone.
 - **A day's allowance,** in sessions and in minutes, for the project and
-  for single roles. The runner measures both itself.
+  for single roles. The runner measures both itself. A session never gets
+  more minutes than the day has left, and with fewer than `least_minutes`
+  left none is started. Minutes count for the hours they were run in.
+- **One bet for a lead session.** The line `Lead sessions go to` in
+  `DIRECTION.md` names bets in turn, as in `b1, b1, b1, s2`. The runner
+  tells the lead which bet this session is for and starts it with the
+  profile on that bet's card. The lead is not started while no bet is
+  open.
 - **No loop.** A run that leaves its role still due and makes no commit
   got nowhere. The role waits, twice as long each time, and after three
   such runs it is held back for a day and you are told.
@@ -294,9 +305,19 @@ What the runner holds to, from outside any model:
   after it. It also reports a commit that names a role other than the one
   that was running.
 - **The harness's own files.** A session that changes a prompt, a tool or
-  a settings file stops the runner until you have looked. It cannot tell
-  your own edit from a role's, so change those files between sessions, or
-  run `resume` afterwards.
+  a settings file stops the runner until you have looked, also when you
+  started that session yourself with `start`. It cannot tell your own edit
+  from a role's, so change those files between sessions, or run `resume`
+  afterwards.
+- **What it started.** Once a session exists the runner does not let go of
+  the project while it runs; if it cannot write down which session it
+  started, it ends that session at once. Every run is marked as unfinished
+  before it starts, and a pass that finds the mark of a run that was never
+  recorded to its end stops the runner.
+- **Its own records.** If the record of runs or of what is held back is
+  there and cannot be read, nothing is started and you are told: a stop
+  or the day's count may be written in it. Repair the file, or move it
+  away to begin again with nothing held back and nothing counted.
 - **The branch.** A session that leaves the working tree on another
   branch, or removes or rewrites the commits it started from, is
   reported.

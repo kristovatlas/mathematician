@@ -575,8 +575,13 @@ class QueueTest(Base):
         (self.board / "inbox" / "watch-2030-01-01-x.md").write_text("a new paper\n")
         due = self.roles()
         self.assertTrue(due["verifier"][0].startswith("1 note waiting in the inbox"))
-        self.assertTrue(due["lead"][0].startswith("1 note waiting in the inbox"))
         self.assertTrue(due["literature-scout"][0].startswith("1 note waiting in the inbox"))
+        # the lead does no work while no bet is open, so a note alone does not call it
+        self.assertNotIn("lead", due)
+        self.add_bet("s1", "active", "small")
+        due = self.roles()
+        self.assertTrue(due["lead"][0].startswith("bet s1 is open for work"))
+        self.assertTrue(due["lead"][1].startswith("1 note waiting in the inbox"))
         (self.board / "inbox" / "ALERT-2030-01-01-x.md").write_text("for the human\n")
         self.assertEqual({role: len(reasons) for role, reasons in self.roles().items()}, {
             role: len(reasons) for role, reasons in due.items()})         # a request to the human calls no role
