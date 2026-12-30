@@ -106,6 +106,7 @@ class Base(unittest.TestCase):
         quiet.start()
         self.addCleanup(quiet.stop)
         run.STOP["asked"] = False
+        run.STOP["session"] = False
 
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True).stdout
@@ -1534,7 +1535,7 @@ class ReviewTest(Base):
         for command in (lambda out: run.stop(self.harness, out=out), lambda out: run.stop(self.harness, "lead", out=out),
                         lambda out: run.resume(self.harness, out=out)):
             lines = []
-            command(lines.append)
+            self.assertEqual(command(lines.append), 1)          # nothing was saved, and the exit status says so
             self.assertIn("runner-state.json cannot be used", lines[0])
         self.assertEqual(run.resume(self.harness, out=lambda line: None), 1)
         self.assertEqual(runrecord.state_path(self.harness).read_text(), "{")
@@ -1542,6 +1543,16 @@ class ReviewTest(Base):
         self.assertEqual(run.check(self.harness, out=lines.append), 1)
         self.assertTrue(any("NOT READY" in line and "runner-state.json" in line for line in lines), lines)
         self.assertEqual(run.start(self.harness, "verifier", out=lambda line: None), 1)
+        self.assertEqual(self.calls(), [])
+        # the same for a run by hand when only the record of runs is damaged
+        runrecord.state_path(self.harness).unlink()
+        runrecord.runs_path(self.harness).write_text("not a run\n")
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+        lines = []
+        self.assertEqual(run.start(self.harness, "verifier", out=lines.append), 1)
+        self.assertTrue(any("NOT READY" in line and "runs.jsonl" in line for line in lines), lines)
         self.assertEqual(self.calls(), [])
 
     def test_positive_control_a_damaged_record_reaches_the_human_and_the_status_page(self):
@@ -1556,6 +1567,43 @@ class ReviewTest(Base):
         self.assertIn("record to repair", self.sink.read_text(encoding="utf-8"))
         runrecord.state_path(self.harness).unlink()
         self.assertNotIn("runner:damaged", {key for key, _, _ in notify.waiting(self.harness)})
+
+    def test_a_stop_for_a_changed_install_holds_for_the_pass_also_when_it_cannot_be_written_down(self):
+        self.note()
+        self.commit("a note")
+        with open(self.harness / "roles" / "verifier.md", "a") as handle:
+            handle.write("\nA line that the checkout does not have.\n")
+        self.commit("someone changed a prompt")
+
+        def full(harness, change):
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(run.runrecord, "change_state", full):
+            code, said = self.once()
+        self.assertIn("the stop could not be written down", said)
+        self.assertIn("run: the runner has stopped: the installed roles and tools differ from the checkout", said)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_state_that_stops_being_readable_in_the_middle_of_a_pass_starts_nothing(self):
+        self.note()
+        self.commit("a note")
+        real, later = runrecord.read_state, []
+
+        def compared(harness):                                  # the last step before the pass reads the state again
+            later.append(1)
+            return []
+
+        def damaged_from_then_on(harness):
+            state = real(harness)
+            return dict(state, unreadable="the file changed under the pass") if later else state
+
+        with mock.patch.object(run, "checked_against_checkout", compared), \
+                mock.patch.object(run.runrecord, "read_state", damaged_from_then_on):
+            code, said = self.once()
+        self.assertEqual(later, [1])
+        self.assertEqual(code, 1)
+        self.assertIn("run: NOT READY: the file changed under the pass", said)
+        self.assertEqual(self.calls(), [])
 
     def test_a_run_started_by_hand_counts_for_no_wait_and_no_hold(self):
         self.note()
@@ -1600,3 +1648,172 @@ class ReviewTest(Base):
         run.check(self.harness, out=lines.append)
         self.assertTrue(any(line.startswith("next: lead on Checker 2, for bet s2 through 'stand-in', for at most "
                                             "30 minutes") for line in lines), lines)
+
+    # ---- what a second read of the repairs added
+
+    def test_positive_control_a_request_to_end_the_session_just_before_it_starts_is_not_lost(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"sleep": 120}]})
+        real = run.prompt_for
+
+        def asked_meanwhile(*args, **kwargs):                   # the pass holds the lock; the session is not there yet
+            run.STOP["session"] = True
+            return real(*args, **kwargs)
+
+        began = time.monotonic()
+        with mock.patch.object(run, "prompt_for", asked_meanwhile):
+            code, said = self.once()
+        self.assertLess(time.monotonic() - began, 60)
+        self.assertIn("verifier ended: stopped", said)
+        self.assertFalse(run.STOP["session"])
+        # and a request left over from before a pass took the lock ends nothing. The session lasts long
+        # enough for the runner to look for a request more than once
+        run.STOP["session"] = True
+        self.plan({"verifier": [{"sleep": 1.6}] + self.handles_note()})
+        self.assertIn("verifier ended: ok", self.once(now=time.time() + 86400)[1])
+
+    def test_positive_control_whatever_goes_wrong_after_a_session_its_record_comes_back(self):
+        def raising(*args, **kwargs):
+            raise RuntimeError("something nobody planned for")
+
+        for name, shows in (("tail", "what the session printed could not be read"),
+                            ("reported_usage", "what the tool reported about its use could not be read"),
+                            ("trim_logs", None),
+                            ("still_holds", "what the session changed could not be checked"),
+                            ("launch", "the runner ended the session after an error of its own")):
+            with self.subTest(name):
+                note = f"verify-2030-01-02-{name.replace('_', '')}.md"
+                self.note(note)
+                self.commit(f"a note for {name}")
+                run.resume(self.harness, out=lambda line: None)
+                self.plan({"verifier": self.handles_note(note)})
+                before = len(self.runs())
+                with mock.patch.object(run, name, raising):
+                    code, said = self.once(now=self.now + 7 * 86400 * (before + 1))
+                self.assertNotIn("could not be set up", said)
+                runs = self.runs()
+                self.assertEqual(len(runs), before + 1, said)
+                record = runs[-1]
+                if shows:
+                    self.assertTrue(any(shows in note for note in record["notes"]), record["notes"])
+                if name == "still_holds":
+                    self.assertEqual(record["own_files_changed"], ["(could not be checked)"])
+                    self.assertIsNotNone(self.state()["halted"])
+                elif name != "launch":
+                    self.assertEqual(record["commits"], 1, record)
+                self.assertIsNone(self.state()["pending"])
+
+    def test_a_stop_or_a_resume_that_cannot_be_saved_says_so(self):
+        def full(harness, change):
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(run.runrecord, "change_state", full):
+            for command in (lambda out: run.stop(self.harness, out=out),
+                            lambda out: run.stop(self.harness, "lead", out=out),
+                            lambda out: run.resume(self.harness, out=out)):
+                lines = []
+                self.assertEqual(command(lines.append), 1)
+                self.assertIn("NOT SAVED", lines[0])
+        self.assertEqual(run.stop(self.harness, "lead", out=lambda line: None), 0)
+
+    def test_a_runner_that_loops_goes_on_after_a_pass_that_went_wrong(self):
+        import contextlib
+        import io
+        passes = []
+
+        def flaky(harness):
+            passes.append(1)
+            if len(passes) == 1:
+                raise RuntimeError("one bad pass")
+            run.STOP["asked"] = True
+            return 0
+
+        said = io.StringIO()
+        with mock.patch.object(run, "once", flaky), mock.patch.object(run.signal, "signal"), \
+                mock.patch.object(run.textio, "safe_output"), contextlib.redirect_stderr(said):
+            code = run.main(["loop", "--harness", str(self.harness), "--every", "0.01"])
+        self.assertEqual((code, len(passes)), (0, 2))
+        self.assertIn("one bad pass", said.getvalue())
+
+    def test_positive_control_a_session_is_ended_when_what_the_day_had_left_is_used_up(self):
+        # in real time: two seconds of the day are left, and the session would go on for two minutes
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"sleep": 120}]})
+        self.settings(day={"minutes": 10}, least_minutes=0.01)
+        now = time.time()
+        began = now - 3600
+        runrecord.append(self.harness, {"role": "lead", "start": began, "end": began + 598, "minutes": 598 / 60,
+                                        "outcome": "ok"})
+        clock = time.monotonic()
+        with mock.patch.object(run, "GRACE_SECONDS", 2):
+            code, said = self.once()
+        took = time.monotonic() - clock
+        self.assertIn("verifier ended: timeout", said)
+        self.assertLess(took, 60)
+        record = self.runs()[-1]
+        self.assertLessEqual(record["allowed_minutes"], 0.04)
+        self.assertLess(record["minutes"], 0.2)
+        # and with that the day is used up: nothing more is started
+        self.assertIn("the project's allowance is used up", self.once()[1])
+
+    def test_a_lock_whose_file_cannot_be_written_is_not_kept(self):
+        def full(handle, entry):
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(run, "note_lock", full):
+            with self.assertRaises(OSError):
+                run.take_lock(self.harness)
+        lock = run.take_lock(self.harness)                      # nobody holds it: it can be taken
+        self.assertIsNotNone(lock)
+        run.release(lock)
+
+    def test_positive_control_a_session_that_could_not_be_started_is_said_to_be_not_started(self):
+        here = Path(self.tmp.name)
+        command = [sys.executable, "-c", "print('x')"]
+        code, how = run.launch(command, None, here / "no-such-folder" / "one.log", str(here), dict(os.environ), 30)
+        self.assertEqual(code, None)
+        self.assertTrue(how.startswith("not started: "), how)
+        code, how = run.launch(command, here / "no-such-prompt.md", here / "two.log", str(here), dict(os.environ), 30)
+        self.assertTrue(how.startswith("not started: "), how)
+        code, how = run.launch(["no-such-program-anywhere"], None, here / "three.log", str(here), dict(os.environ), 30)
+        self.assertTrue(how.startswith("not started: "), how)
+        self.assertEqual(run.launch(command, None, here / "four.log", str(here), dict(os.environ), 30), (0, "exited"))
+
+    def test_a_record_that_cannot_be_written_for_a_reason_nobody_planned_for_still_stops_the_runner(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+
+        def odd(harness, entry):
+            raise RuntimeError("something nobody planned for")
+
+        with mock.patch.object(run.runrecord, "append", odd):
+            code, said = self.once()
+        self.assertIn("verifier ended: ok", said)
+        self.assertIn("something nobody planned for", self.state()["halted"]["why"])
+
+    def test_a_request_to_end_a_session_left_over_from_earlier_does_not_end_a_run_started_by_hand(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"sleep": 1.6}] + self.handles_note()})
+        run.STOP["session"] = True
+        lines = []
+        self.assertEqual(run.start(self.harness, "verifier", out=lines.append), 0, lines)
+        self.assertTrue(any("verifier ended: ok" in line for line in lines), lines)
+
+    def test_when_nothing_at_all_can_be_written_the_pass_says_what_the_next_one_will_do(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+
+        def full(harness, change):
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(run.runrecord, "change_state", full):
+            code, said = self.once()
+        self.assertEqual(self.calls(), [])                      # the mark could not be made, so nothing was started
+        self.assertIn("the session of verifier could not be set up", said)
+        self.assertIn("Nothing marks this run as unfinished either, so the next pass will try again", said)
+        self.assertIn("run: starting verifier", self.once(now=time.time() + 86400)[1])

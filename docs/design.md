@@ -367,6 +367,13 @@ What is checked, and how far to trust it.
   a write cut off at the wrong moment needs a person.
 - A run started by hand is outside the day's allowance. Its minutes are
   counted afterwards.
+- A session that is ended at its time limit gets twenty seconds to finish
+  before it is ended outright. They are counted, and they can take a day
+  that far past its allowance of minutes. With fewer than `least_minutes`
+  left in a day, those minutes go unused.
+- A pass of `loop` that ends with an error of the runner's own is printed
+  and the loop goes on. Nobody is told beyond that print, unless the pass
+  had started a session: then the next pass stops the runner and says so.
 - The turn among the lead's bets is counted from the sessions logged on
   the board, so it jumps when a bet is moved to the retired ones.
 - Ending one session without ending a runner that loops uses a signal

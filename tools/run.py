@@ -160,6 +160,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
@@ -414,7 +415,11 @@ def take_lock(harness, left_over=None):
         if left_over is not None:
             left_over.update(before)
         return handle
-    note_lock(handle, {"pid": os.getpid(), "since": time.time()})
+    try:
+        note_lock(handle, {"pid": os.getpid(), "since": time.time()})
+    except OSError:
+        handle.close()
+        raise
     return handle
 
 
@@ -717,18 +722,31 @@ def launch(argv, stdin_path, log_path, cwd, env, limit_seconds, began=None):
     Once the session exists this function does not return, and does not
     raise, while it is still running: whatever goes wrong here, the session
     is ended first. Otherwise the caller would give up the lock with a
-    session still at work, and the next pass would start a second one."""
-    STOP["session"] = False
-    with open(log_path, "ab") as log:
-        stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    session still at work, and the next pass would start a second one.
+
+    A request to end the session that arrived after the pass took the lock
+    and before the session existed is honoured: the session is started and
+    ended at once. The caller clears the request before it takes the lock."""
+    try:
+        log = open(log_path, "ab")
+    except OSError as exc:
+        return None, f"not started: {exc}"
+    with log:
+        stdin = None
         try:
-            child = subprocess.Popen(argv, stdin=stdin, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, env=env,
-                                     start_new_session=True)
+            if stdin_path:
+                stdin = open(stdin_path, "rb")
+            child = subprocess.Popen(argv, stdin=stdin if stdin_path else subprocess.DEVNULL, stdout=log,
+                                     stderr=subprocess.STDOUT, cwd=cwd, env=env, start_new_session=True)
         except (OSError, ValueError) as exc:
-            log.write(f"runner: the command could not be started: {exc}\n".encode("utf-8", "replace"))
+            try:
+                log.write(f"runner: the command could not be started: {exc}\n".encode("utf-8", "replace"))
+                log.flush()
+            except OSError:
+                pass
             return None, f"not started: {exc}"
         finally:
-            if stdin_path:
+            if stdin is not None:
                 stdin.close()
         how = None
         try:
@@ -856,9 +874,14 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
                        for name in PLACE.findall(item))
     env = dict(os.environ, **launcher.get("env", {}), MATHEMATICIAN_ROLE=role, MATHEMATICIAN_HARNESS=str(harness))
     clock = time.monotonic()
-    code, how = launch(argv, prompt_path if on_stdin else None, log_path, str(top), env, minutes * 60,
-                       began=None if lock is None else lambda pid: note_lock(lock, dict(holding, session=pid)))
+    try:
+        code, how = launch(argv, prompt_path if on_stdin else None, log_path, str(top), env, minutes * 60,
+                           began=None if lock is None else lambda pid: note_lock(lock, dict(holding, session=pid)))
+    except Exception as exc:            # launch lets nothing out before it has ended the session
+        code, how = None, f"cut off: {exc}"
     ran = (time.monotonic() - clock) / 60
+    # From here on a session may have run. Nothing below may end this function without a record: a caller
+    # that got none would take it that nothing was started, and would write that no file changed.
 
     def examine():
         outside, found_notes = 0, []
@@ -906,14 +929,13 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
 
     try:
         seen = examine()
-    except (check_writes.CannotCheck, OSError, subprocess.SubprocessError, ValueError) as exc:
+    except Exception as exc:
         # not knowing is not the same as nothing having changed: the runner stops until someone has looked
         seen = {"outside": 1, "notes": [f"what the session changed could not be checked: {exc}"],
                 "head_after": None, "named": {}, "touched": ["(could not be checked)"], "signoffs": False}
     notes += seen["notes"]
 
-    end_of_output = tail(log_path)
-    usage, tokens = reported_usage(log_path, launcher)
+    usage = tokens = None
     if how == "stopped":
         outcome = "stopped"
     elif how == "timeout":
@@ -928,12 +950,20 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
     elif how.startswith("cut off"):
         outcome = "failed"
         notes.append(f"the runner ended the session after an error of its own: {how.split(': ', 1)[-1]}")
-    elif launcher.get("limit") and re.search(launcher["limit"], end_of_output):
-        outcome = "limit"
-    elif launcher.get("refused") and re.search(launcher["refused"], end_of_output):
-        outcome = "refused"
     else:
         outcome = "ok" if code == 0 else "failed"
+        try:
+            end_of_output = tail(log_path)
+            if launcher.get("limit") and re.search(launcher["limit"], end_of_output):
+                outcome = "limit"
+            elif launcher.get("refused") and re.search(launcher["refused"], end_of_output):
+                outcome = "refused"
+        except Exception as exc:
+            notes.append(f"what the session printed could not be read for a usage limit or a declined task: {exc}")
+    try:
+        usage, tokens = reported_usage(log_path, launcher)
+    except Exception as exc:
+        notes.append(f"what the tool reported about its use could not be read: {exc}")
     record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)), "start": started,
               "end": started + ran * 60, "minutes": round(ran, 2), "allowed_minutes": round(minutes, 2),
               "role": role, "by": by, "bet": chosen.get("bet") or "",
@@ -946,12 +976,15 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
               "usage": usage, "tokens": tokens, "log": str(log_path)}
     try:
         runrecord.append(harness, record)
-    except OSError as exc:
+    except Exception as exc:
         # the caller still gets what happened; it stops the runner, because a run that is not on record
         # is a run the day's allowance does not count
-        record["unrecorded"] = board.one_line(str(exc))
+        record["unrecorded"] = board.one_line(str(exc)) or type(exc).__name__
         record["notes"].append(f"this run could not be written to the record of runs: {record['unrecorded']}")
-    trim_logs(folder, settings["keep_logs"])
+    try:
+        trim_logs(folder, settings["keep_logs"])
+    except Exception:
+        pass                            # old output staying a little longer is no reason to lose the record
     return record
 
 
@@ -1193,6 +1226,7 @@ def once(harness, now=None, out=print):
         return 1
     settings, election, roles = found
     left_over = {}
+    STOP["session"] = False             # "stop --now" asks only a runner that holds the lock: none is owed yet
     lock = take_lock(harness, left_over)
     if lock is None:
         running = holder(harness)
@@ -1227,9 +1261,17 @@ def once(harness, now=None, out=print):
         if differs:
             why = ("the installed roles and tools differ from the checkout the runner is run from ("
                    + ", ".join(differs[:8]) + "). Update the install from that checkout, or put back what changed")
-            runrecord.change_state(harness, lambda state: state["halted"] is None and state.update(
-                halted={"ts": when, "why": why}))
+            try:
+                runrecord.change_state(harness, lambda state: state["halted"] is None and state.update(
+                    halted={"ts": when, "why": why}))
+            except (OSError, runrecord.Unreadable) as exc:
+                out(f"run: the stop could not be written down ({exc}); it holds for this pass all the same")
+                out(f"run: the runner has stopped: {why}. Start it again with: run.py resume")
+                return 0
         state = runrecord.read_state(harness)
+        if state["unreadable"]:                                 # it was readable a moment ago; go by what it is now
+            say_damage([state["unreadable"]], out)
+            return 1
         if state["halted"]:
             out(f"run: the runner has stopped: {state['halted']['why']}. Start it again with: run.py resume")
             return 0
@@ -1296,6 +1338,7 @@ def start(harness, role, profile=None, out=print):
     if not usable_records(harness, out):
         return 1
     left_over = {}
+    STOP["session"] = False
     lock = take_lock(harness, left_over)
     if lock is None or left_over:
         out(f"run: a session is already running ({holder(harness).get('role', '?')}); nothing was started")
@@ -1391,6 +1434,7 @@ def stop(harness, role=None, now_too=False, out=print):
     The hold is the person's: no session that ends meanwhile lifts it."""
     harness = Path(harness).resolve()
     when = time.time()
+    saved = True
     try:
         if role is None:
             runrecord.change_state(harness, lambda state: state.update(
@@ -1400,7 +1444,12 @@ def stop(harness, role=None, now_too=False, out=print):
             runrecord.change_state(harness, lambda state: state["roles"].setdefault(role, {}).update(by_hand=True))
             out(f"{role} will not be started until: run.py resume {role}")
     except runrecord.Unreadable as exc:
+        saved = False
         out(f"{exc}. The runner starts nothing while that is so; repair the file or move it away")
+    except OSError as exc:
+        saved = False
+        out(f"NOT SAVED: the stop could not be written down ({exc}), so the runner may start "
+            f"{'roles' if role is None else role} again")
     if now_too:
         running, left_over = holder(harness), {}
         lock = take_lock(harness, left_over)
@@ -1426,7 +1475,7 @@ def stop(harness, role=None, now_too=False, out=print):
                 out(f"the running session could not be reached: {exc}")
         else:
             out(f"the session that is running belongs to {running.get('role', '?')}; it was left alone")
-    return 0
+    return 0 if saved else 1
 
 
 def resume(harness, role=None, out=print):
@@ -1447,6 +1496,9 @@ def resume(harness, role=None, out=print):
         runrecord.change_state(harness, clear)
     except runrecord.Unreadable as exc:
         out(f"{exc}. Repair the file, or move it away to begin again with nothing held back")
+        return 1
+    except OSError as exc:
+        out(f"NOT SAVED: this could not be written down ({exc}); what was held back still is")
         return 1
     out("the runner may start roles again" if role is None else f"{role} may be started again")
     return 0
@@ -1489,7 +1541,10 @@ def main(argv=None):
         if not args.every > 0:
             parser.error("--every must be above 0")
         while not STOP["asked"]:
-            once(harness)
+            try:
+                once(harness)
+            except Exception:           # the next pass finds what this one left behind, and says so
+                traceback.print_exc()
             wake = time.monotonic() + args.every
             while not STOP["asked"] and time.monotonic() < wake:
                 time.sleep(min(1, args.every))

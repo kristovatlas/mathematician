@@ -86,14 +86,14 @@ flowchart TD
     I -->|"yes"| H["Run the guard, tell you what waits,<br/>rewrite the status page"]
     H --> E{"Runner<br/>switched on?"}
     E -->|"no"| X2(["End. No role is started."])
-    E -->|"yes"| D{"Can the runner read<br/>its own records?"}
-    D -->|"no"| X8(["Tell you which one.<br/>Start nothing."])
-    D -->|"yes"| S{"Settings and<br/>election usable?"}
+    E -->|"yes"| S{"Settings and<br/>election usable?"}
     S -->|"no"| X3(["Tell you what to repair.<br/>Start nothing."])
     S -->|"yes"| L{"Is a session<br/>running?"}
     L -->|"yes, under another pass"| X4(["End. One session at a time."])
     L -->|"yes, and its runner is gone"| HALT(["Stop the runner<br/>and tell you"])
-    L -->|"no"| U{"Was the run before this one<br/>recorded to its end?"}
+    L -->|"no"| D{"Can the runner read<br/>its own records?"}
+    D -->|"no"| X8(["Tell you which one.<br/>Start nothing."])
+    D -->|"yes"| U{"Was the run before this one<br/>recorded to its end?"}
     U -->|"no"| HALT
     U -->|"yes"| V{"Run from a checkout:<br/>does the install match it?"}
     V -->|"no"| HALT
@@ -274,10 +274,10 @@ no end and nothing a session does lifts it: only `run.py resume ROLE`.
 | How the session ended | What follows |
 |---|---|
 | It ended by itself, well or with an error | The rule above |
-| Its time was up | The session and everything it started are ended. Then the rule above. |
+| Its time was up, or the day's minutes were | The session and everything it started are ended. Then the rule above. |
 | The tool reported a usage limit | The launcher waits an hour, doubling up to eight. A role with a `fallback` profile goes on with that model meanwhile. Needs the launcher's `"limit"` pattern. |
 | The model declined the task | The role's next run uses its `fallback` profile, if it has one. Otherwise the rule above. Needs the launcher's `"refused"` pattern. |
-| You ended it with `run.py stop --now` | Nothing is counted against the role |
+| You ended it with `run.py stop --now` | Nothing is counted against the role. A runner started with `loop` goes on with its next pass. |
 
 Whatever the ending, the runner then checks the files and the new commits
 against the role's lane and writes one line about the run. A session that
