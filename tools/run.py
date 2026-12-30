@@ -835,7 +835,7 @@ def after(harness, settings, election, record, now, has_fallback):
     def update(state):
         mine = state["roles"].setdefault(role, {})
         waits = state["launchers"].setdefault(launcher, {})
-        mine.pop("fallback", None)
+        mine.pop("fallback", None)      # asked for one run; cleared here, so a run that was cut off asks again
         if record["own_files_changed"]:
             state["halted"] = {"ts": now, "why": f"the session of {role} that began {record['ts']} changed the "
                                                  f"harness's own files: " + ", ".join(record["own_files_changed"][:8])}
@@ -865,6 +865,7 @@ def after(harness, settings, election, record, now, has_fallback):
             mine["hold_until"] = now + HELD_HOURS * 3600
             mine["strikes"] = settings["strikes"] - 1      # one more such run holds it again
         else:
+            mine.pop("held", None)      # an earlier hold has run out; this is an ordinary wait again
             mine["hold_until"] = now + settings["retry_minutes"] * 60 * 2 ** (strikes - 1)
 
     state = runrecord.change_state(harness, update)
@@ -1021,14 +1022,14 @@ def once(harness, now=None, out=print):
             + "; ".join(chosen["reasons"])[:300])
         own = election.get("roles", {}).get(chosen["role"], {})
         has_fallback = FALLBACK in (own.get("profiles") or {})
-        if chosen["profile"] == FALLBACK:           # the one run that was asked to use the other model
-            runrecord.change_state(harness, lambda state: state["roles"].get(chosen["role"], {}).pop(
-                "fallback", None))
         try:
             record = session(harness, settings, chosen, now=now, lock=lock)
         except (OSError, check_writes.CannotCheck, subprocess.SubprocessError) as exc:
             # nothing was started: say so, and let the role wait as after any run that got nowhere
-            current = head(check_writes.Git(check_writes.locate(str(harness))[1]))
+            try:
+                current = head(check_writes.Git(check_writes.locate(str(harness))[1]))
+            except (OSError, check_writes.CannotCheck, subprocess.SubprocessError):
+                current = None
             record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when)), "start": when, "end": when,
                       "minutes": 0, "role": chosen["role"], "by": "runner", "reasons": [],
                       "model": chosen["entry"].get("model", ""), "effort": chosen["entry"].get("effort", ""),

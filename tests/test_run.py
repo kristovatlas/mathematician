@@ -48,7 +48,16 @@ for step in plan.get(role, plan.get("*", [])):
     elif "run" in step:
         subprocess.run(step["run"], check=False, stdout=subprocess.DEVNULL)
     elif "sleeper" in step:
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        code = ("import signal, sys, time\n"
+                "def asked(*_):\n"
+                "    open(sys.argv[1], 'w').write('asked to end')\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, asked)\n"
+                "open(sys.argv[1] + '.ready', 'w').write('x')\n"
+                "time.sleep(120)\n")
+        child = subprocess.Popen([sys.executable, "-c", code, step["sleeper"] + ".asked"])
+        while not os.path.exists(step["sleeper"] + ".asked.ready"):
+            time.sleep(0.05)
         open(step["sleeper"], "w").write(str(child.pid))
     elif "sleep" in step:
         time.sleep(step["sleep"])
@@ -324,6 +333,8 @@ class LimitsTest(Base):
         while not gone(pid) and time.time() < deadline:
             time.sleep(0.1)
         self.assertTrue(gone(pid), "a process the session started is still running")
+        # and it was asked first, so that it could put its work away, not only ended
+        self.assertEqual(Path(str(pid_file) + ".asked").read_text(), "asked to end")
         self.assertIn("You have 0.02 minutes.", self.calls()[0]["stdin"])
 
     def test_a_role_may_have_its_own_time_limit(self):
@@ -354,6 +365,17 @@ class LimitsTest(Base):
                       self.once(now=self.now + 180)[1])
         self.settings(day={"sessions": 2})                  # a day later the allowance is there again
         self.assertIn("run: starting lead", self.once(now=self.now + 86400 + 200)[1])
+
+    def test_a_role_s_own_allowance_counts_only_its_own_runs(self):
+        self.note()
+        self.commit("a note")
+        for minutes_ago in (50, 40):
+            runrecord.append(self.harness, {"role": "lead", "start": self.now - minutes_ago * 60,
+                                            "end": self.now - minutes_ago * 60 + 60, "minutes": 1, "outcome": "ok"})
+        self.settings(roles={"verifier": {"day": {"sessions": 2}}})
+        self.assertEqual(runrecord.spent(self.runs(), self.now, "verifier")["sessions"], 0)
+        self.assertEqual(runrecord.spent(self.runs(), self.now, "lead")["sessions"], 2)
+        self.assertIn("run: starting verifier", self.once(now=self.now)[1])
 
     def test_the_allowance_of_minutes_and_of_reported_tokens(self):
         self.note()
@@ -441,15 +463,34 @@ class TroubleTest(Base):
         page = status.to_markdown(status.build(status.gather(self.harness, now=third + 3600)))
         self.assertIn("**verifier is held back** until", page)
         self.assertIn("run.py resume verifier", page)
-        # a day later it is tried once more, and one more such run holds it again
-        self.once(now=third + 24 * 3600 + 60)
+        # a day later it is tried once more, and one more such run holds it again for a day
+        fourth = third + 24 * 3600 + 60
+        self.once(now=fourth)
         self.assertEqual(len(self.runs()), 4)
-        self.assertIn("held", self.state()["roles"]["verifier"])
+        mine = self.state()["roles"]["verifier"]
+        self.assertIn("held", mine)
+        self.assertEqual(round(mine["hold_until"] - fourth), 24 * 3600)
         run.resume(self.harness, "verifier", out=lambda line: None)
         self.assertEqual(self.state()["roles"]["verifier"], {})
         self.plan({"verifier": self.handles_note()})
         self.assertIn("verifier ended: ok", self.once(now=third + 24 * 3600 + 120)[1])
         self.assertEqual(self.state()["roles"]["verifier"], {})
+
+    def test_a_hold_that_has_run_out_does_not_leave_its_reason_behind(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"exit": 3}]})
+        self.settings(strikes=2)
+        self.once(now=self.now)
+        self.once(now=self.now + 16 * 60)
+        self.assertIn("held", self.state()["roles"]["verifier"])
+        self.settings(strikes=5)                            # the human allows more tries; the hold runs out
+        later = self.now + 25 * 3600
+        self.once(now=later)
+        mine = self.state()["roles"]["verifier"]
+        self.assertNotIn("held", mine)                      # it only waits to be tried again now
+        self.assertEqual(runrecord.held(self.state(), later + 60), {})
+        self.assertIn("it waits until", self.once(now=later + 60)[1])
 
     def test_a_run_that_commits_is_no_strike_even_when_its_role_stays_due(self):
         self.add_bet()
@@ -1019,6 +1060,14 @@ class PassWorkTest(Base):
         after = page.read_text(encoding="utf-8")
         self.assertNotEqual(after, before)
         self.assertIn("The runner is **off**", after)
+
+    def test_positive_control_a_pass_tells_the_human_of_a_machine_alert(self):
+        full = [guard.finding("alert", "disk", "/data is 97% full", id="/data")]
+        with mock.patch.object(run.guard, "run_checks", lambda cfg: list(full)):
+            self.once()
+        self.assertIn("machine alert", self.sink.read_text(encoding="utf-8"))
+        record = json.loads((self.board / "metrics" / "guard.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(record["level"], "alert")
 
     def test_the_page_can_also_be_written_as_html_and_says_what_the_runner_did(self):
         target = Path(self.tmp.name) / "status.html"
