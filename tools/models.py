@@ -46,9 +46,13 @@ import json
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import textio  # noqa: E402
+
 FIELDS = ("model", "command", "effort", "session", "note")
 SESSIONS = ("fresh", "persistent")
-CHECKERS = ("verifier", "drift-check", "direction-review", "obstruction-hunter")
+CHECKERS = ("verifier", "drift-check", "direction-review", "obstruction-finder")
 
 
 def harness_dir(given=None):
@@ -58,15 +62,22 @@ def harness_dir(given=None):
 def load(harness):
     """The election as recorded, and the names of all roles."""
     path = Path(harness) / "board" / "models.json"
-    data = json.loads(path.read_text()) if path.exists() else {}
-    roles = sorted(json.loads((Path(harness) / "roles" / "permissions.json").read_text()))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        roles = sorted(json.loads((Path(harness) / "roles" / "permissions.json").read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"the election of models cannot be read: {exc}")
+    if not isinstance(data, dict) or not isinstance(data.get("roles", {}), dict) \
+            or not isinstance(data.get("default", {}), dict):
+        raise SystemExit(f"the election of models cannot be used: {path} does not hold an object with "
+                         f"\"default\" and \"roles\"")
     return data, roles
 
 
 def save(harness, data):
     path = Path(harness) / "board" / "models.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def filled(entry):
@@ -138,16 +149,18 @@ def assign(data, roles, default_model=None, models=(), efforts=()):
     """Apply choices given on a command line. Returns the changed election."""
     data.setdefault("default", {})
     data.setdefault("roles", {})
-    if default_model:
-        data["default"]["model"] = default_model
+    if default_model is not None:
+        if not default_model.strip() or "\n" in default_model:
+            raise SystemExit("the default model needs a name, on one line")
+        data["default"]["model"] = default_model.strip()
     for field, pairs in (("model", models), ("effort", efforts)):
         for pair in pairs:
             role, sep, value = pair.partition("=")
-            if not sep or not value:
-                raise SystemExit(f"expected ROLE=VALUE, got '{pair}'")
+            if not sep or not value.strip() or "\n" in value:
+                raise SystemExit(f"expected ROLE=VALUE with a value on one line, got '{pair}'")
             if role not in roles:
                 raise SystemExit(f"'{role}' is not a role; the roles are: {', '.join(roles)}")
-            data["roles"].setdefault(role, {})[field] = value
+            data["roles"].setdefault(role, {})[field] = value.strip()
     return data
 
 
@@ -186,6 +199,7 @@ def report(harness):
 
 
 def main(argv=None):
+    textio.safe_output()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("show", "check", "get", "set"):

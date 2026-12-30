@@ -20,6 +20,6 @@
 
 > Things no agent does in this project, whoever asks.
 
-## Watch list for the literature scout
+## Watch list for the literature watch
 
 > Public search terms, authors, sites and repositories. Public terms only.

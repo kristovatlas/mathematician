@@ -1,12 +1,16 @@
 # Bet <id>: <short name>
 
-> Copy this directory to `bets/<id>/`. The card is written by the planner
-> and the human before work starts. The lead does not edit it. It should
-> fit on one screen.
+> Copy this directory to `bets/<id>/`. The card is written by the direction
+> review and the human before work starts. The lead does not edit it. It
+> should fit on one screen.
+>
+> A main bet needs the human's sign-off, given with `tools/bets.py sign
+> <id> --by <name>`. It covers the card as it reads at that moment: a
+> later change to anything except the status line and the history section
+> ends it. Remove these instruction lines before asking for the sign-off.
 
-Status: proposed | active | paused | won | killed
+Status: proposed | active | paused | won | closed
 Kind: main | small
-Signed off by:      > the human and the date; required before a main bet is active
 
 ## Claim
 
@@ -28,13 +32,15 @@ Signed off by:      > the human and the date; required before a main bet is acti
 > done, and why this method can reach it. If the method removes items one
 > at a time, say how many there are and what removes the rest.
 
-## Cheapest test that could kill it
+## Cheapest test that could show it fails
 
 ## Budget
 
-Tokens:        CPU-hours:        Calendar days:
+Sessions:        > a whole number of lead sessions; the bet closes when they are used
+Until:           > optional end date as YYYY-MM-DD; the bet closes after it
+CPU-hours:       > for long computations, as a guide for the resource manager
 Small-step allowance:      > work on anything not named here before a proposal is needed
-Lead profile:              > which profile in `models.json` the lead runs with on this bet, if it has several
+Lead profile:              > which profile in `models.json` the lead is started with on this bet, if it has several
 
 ## Giving-up rule
 
@@ -46,4 +52,5 @@ Lead profile:              > which profile in `models.json` the lead runs with o
 
 ## History
 
-> Dated lines: proposed, signed off, each review's decision and its reason.
+> Dated lines: proposed, each review's decision and its reason, every
+> change made to this card and why.

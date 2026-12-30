@@ -1,0 +1,360 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import bets  # noqa: E402
+import install  # noqa: E402
+
+os.environ.setdefault("GIT_CEILING_DIRECTORIES", str(Path(tempfile.gettempdir()).resolve()))
+
+CARD = """# Bet {id}: round widgets
+
+Status: {status}
+Kind: {kind}
+
+## Claim
+
+Every widget is round.
+
+## Budget
+
+Sessions: {sessions}
+{until}
+## History
+
+2030-01-01 proposed.
+"""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "project"
+        self.repo.mkdir()
+        self.harness = self.repo / "harness"
+        install.install(self.harness)
+        self.now = time.mktime((2030, 6, 15, 12, 0, 0, 0, 0, 0)) - time.timezone
+
+    def bet(self, name="b1", status="active", kind="main", sessions="5", until="", logged=0):
+        folder = self.harness / "board" / "bets" / name
+        folder.mkdir(exist_ok=True)
+        (folder / "card.md").write_text(CARD.format(id=name, status=status, kind=kind, sessions=sessions,
+                                                    until=f"Until: {until}\n" if until else ""))
+        (folder / "log.md").write_text(f"# Log for bet {name}\n")
+        self.log(logged, name)
+        return folder
+
+    def log(self, count=1, name="b1"):
+        with open(self.harness / "board" / "bets" / name / "log.md", "a") as handle:
+            for _ in range(count):
+                handle.write("\n## 2030-06-01 session\n\nDid: something\nMeasure: 3 of 9\n")
+
+    def card(self, name="b1"):
+        return self.harness / "board" / "bets" / name / "card.md"
+
+    def state(self, name="b1"):
+        return bets.state(self.harness, name, now=self.now)
+
+    def reasons(self, name="b1"):
+        return " / ".join(self.state(name)["closed"])
+
+    def tool(self, *args):
+        return subprocess.run([sys.executable, str(self.harness / "tools" / "bets.py"), *args],
+                              capture_output=True, text=True)
+
+
+class SignOffTest(Base):
+    def test_positive_control_a_main_bet_is_closed_until_the_human_signs(self):
+        self.bet()
+        self.assertFalse(self.state()["open"])
+        self.assertIn("has not signed this main bet off", self.reasons())
+        bets.sign(self.harness, "b1", "A Human")
+        self.assertTrue(self.state()["open"], self.reasons())
+        self.assertEqual(self.state()["signed_by"], "A Human")
+
+    def test_positive_control_writing_a_name_on_the_card_signs_nothing(self):
+        self.bet()
+        with open(self.card(), "a") as handle:
+            handle.write("\nSigned off by: A Human, 2030-06-01\n")
+        self.card().write_text(self.card().read_text().replace("Kind: main", "Kind: main\nSigned off by: A Human"))
+        self.assertIn("has not signed this main bet off", self.reasons())
+
+    def test_positive_control_any_change_to_a_signed_card_ends_the_sign_off(self):
+        for change in (lambda t: t.replace("Sessions: 5", "Sessions: 50"),
+                       lambda t: t.replace("Every widget is round.", "Most widgets are round."),
+                       lambda t: t.replace("## Budget", "> the budget below was agreed to be 50\n\n## Budget"),
+                       lambda t: t.replace("## Budget", "Until: 2031-01-01\n\n## Budget"),
+                       lambda t: t.replace("# Bet b1: round widgets", "# Bet b1: square widgets"),
+                       lambda t: t + "\n## Budget\n\nSessions: 50\n"):
+            with self.subTest(change=change(CARD)[:0] or change):
+                self.bet()
+                bets.sign(self.harness, "b1", "A Human")
+                self.assertTrue(self.state()["open"])
+                self.card().write_text(change(self.card().read_text()))
+                self.assertFalse(self.state()["open"])
+                self.assertIn("changed after the human signed it off", self.reasons())
+
+    def test_status_and_history_may_change_under_a_sign_off(self):
+        self.bet(status="proposed")
+        bets.sign(self.harness, "b1", "A Human")
+        text = self.card().read_text().replace("Status: proposed", "Status: active")
+        self.card().write_text(text + "2030-06-02 review: continue, because the measure moved.\n")
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_positive_control_a_line_in_the_history_sets_nothing(self):
+        self.bet(sessions="2", logged=2)
+        bets.sign(self.harness, "b1", "A Human")
+        bets.append_event(self.harness, "b1", "Drift check", "ON TRACK. fine", now=self.now)
+        self.assertIn("the budget is spent", self.reasons())
+        with open(self.card(), "a") as handle:
+            handle.write("Sessions: 50\nKind: small\nUntil: 2099-01-01\n")
+        current = self.state()
+        self.assertEqual((current["budget"], current["kind"], current["until"]), (2, "main", ""))
+        self.assertIn("the budget is spent", self.reasons())
+
+    def test_signing_again_covers_the_new_card(self):
+        self.bet()
+        bets.sign(self.harness, "b1", "A Human")
+        self.card().write_text(self.card().read_text().replace("Sessions: 5", "Sessions: 8"))
+        self.assertFalse(self.state()["open"])
+        bets.sign(self.harness, "b1", "A Human")
+        self.assertTrue(self.state()["open"])
+        with self.assertRaises(SystemExit):
+            bets.sign(self.harness, "no-such-bet", "A Human")
+        with self.assertRaises(SystemExit):
+            bets.sign(self.harness, "b1", "  ")
+
+    def test_line_endings_do_not_end_a_sign_off(self):
+        self.bet()
+        bets.sign(self.harness, "b1", "A Human")
+        self.card().write_bytes(self.card().read_text().replace("\n", "\r\n").encode())
+        self.assertTrue(self.state()["open"], self.reasons())
+
+
+class CardRulesTest(Base):
+    def test_status_must_be_exactly_active(self):
+        for status, opened in (("active", True), ("Active", True), ("proposed", False), ("paused", False),
+                               ("won", False), ("closed", False), ("", False),
+                               ("active, but see the note", False), ("proposed | active | paused", False)):
+            with self.subTest(status=status):
+                self.bet(status=status, kind="small")
+                self.assertEqual(self.state()["open"], opened, self.reasons())
+
+    def test_positive_control_a_small_bet_needs_no_sign_off_but_stays_small(self):
+        self.bet(kind="small", sessions="5")
+        self.assertTrue(self.state()["open"], self.reasons())
+        self.bet(kind="small", sessions="6")
+        self.assertIn("a small bet may use at most 5 sessions", self.reasons())
+        gates = self.harness / "board" / "gates.json"
+        gates.write_text(json.dumps({"small_bet_sessions": 8}))
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_positive_control_kind_must_be_said(self):
+        for kind in ("", "main | small", "medium"):
+            with self.subTest(kind=kind):
+                self.bet(kind=kind)
+                self.assertIn("does not say whether this is a main or a small bet", self.reasons())
+
+    def test_positive_control_budget_must_be_a_whole_number(self):
+        for sessions in ("", "> a whole number of lead sessions", "a few", "5 or so", "2.5", "-3"):
+            with self.subTest(sessions=sessions):
+                self.bet(kind="small", sessions=sessions)
+                self.assertIn("sets no session budget", self.reasons())
+        self.bet(kind="small", sessions="4   > a whole number of lead sessions")
+        self.assertEqual(self.state()["budget"], 4)
+
+    def test_positive_control_a_spent_budget_closes_the_bet(self):
+        self.bet(kind="small", sessions="3", logged=2)
+        bets.append_event(self.harness, "b1", "Drift check", "ON TRACK. fine", now=self.now)
+        self.assertTrue(self.state()["open"], self.reasons())
+        self.log()
+        bets.append_event(self.harness, "b1", "Drift check", "ON TRACK. fine", now=self.now)
+        current = self.state()
+        self.assertFalse(current["open"])
+        self.assertEqual(current["needs_review"], ["the budget is spent: 3 of 3 sessions"])
+
+    def test_positive_control_the_end_date(self):
+        self.bet(kind="small", until="2030-06-15")
+        self.assertTrue(self.state()["open"], self.reasons())             # the last day still counts
+        self.bet(kind="small", until="2030-06-14")
+        self.assertIn("the end date 2030-06-14 has passed", self.reasons())
+        self.bet(kind="small", until="next month")
+        self.assertIn("is not a date written as YYYY-MM-DD", self.reasons())
+        self.bet(kind="small", until="> optional end date as YYYY-MM-DD")
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_the_template_card_is_not_open(self):
+        folder = self.harness / "board" / "bets" / "b1"
+        folder.mkdir()
+        (folder / "card.md").write_text((ROOT / "board" / "bets" / "TEMPLATE" / "card.md").read_text())
+        current = self.state()
+        self.assertFalse(current["open"])
+        self.assertEqual((current["status"], current["kind"], current["budget"]), ("(not set)", "-", None))
+        self.assertEqual(bets.bet_ids(self.harness), ["b1"])
+
+    def test_unknown_bet_and_unusable_limits(self):
+        with self.assertRaises(SystemExit):
+            self.state("no-such-bet")
+        self.bet(kind="small")
+        gates = self.harness / "board" / "gates.json"
+        for junk in ('{"small_bet_sessions": 0}', '{"unchecked_sessions": "2"}', '{"small_bet_sessions": true}',
+                     '{"signed": []}', '{"smal_bet_sessions": 9}', "[]", "{broken"):
+            with self.subTest(junk=junk):
+                gates.write_text(junk)
+                with self.assertRaises(SystemExit):
+                    bets.state(self.harness, "b1")
+
+
+class DriftTest(Base):
+    def verdict(self, text, reason="because of the measure"):
+        return bets.append_event(self.harness, "b1", "Drift check", f"{text}. {reason}", now=self.now)
+
+    def test_positive_control_sessions_without_a_check_close_the_bet(self):
+        self.bet(kind="small", sessions="5", logged=1)
+        self.assertTrue(self.state()["open"], self.reasons())
+        self.log()
+        self.assertIn("2 sessions have had no drift check", self.reasons())
+        self.assertEqual(self.state()["needs_review"], [])           # the drift check opens it, not a review
+        self.verdict("ON TRACK")
+        self.assertTrue(self.state()["open"], self.reasons())
+        self.log()
+        self.assertTrue(self.state()["open"])
+        self.log()
+        self.assertFalse(self.state()["open"])
+
+    def test_positive_control_a_verdict_not_written_by_the_tool_is_no_check(self):
+        self.bet(kind="small", logged=2)
+        checks = self.harness / "board" / "bets" / "b1" / "checks.md"
+        checks.write_text("# Checks\n\n## Verdicts\n\n"
+                          "Drift check 2030-06-01: on track\n"
+                          "- Drift check 2030-06-01T10:00Z at abc, 2 sessions logged: ON TRACK. fine\n"
+                          "**Verdict:** ON TRACK\n"
+                          "Drift check: STOP\n")
+        current = self.state()
+        self.assertEqual((current["verdicts"], current["unchecked"]), ([], 2))
+        self.assertFalse(current["open"])
+
+    def test_positive_control_a_line_with_no_verdict_word_is_flagged(self):
+        self.bet(kind="small", logged=1)
+        checks = self.harness / "board" / "bets" / "b1" / "checks.md"
+        for text in ("fine by me", "ON TRACK", "on track. fine", "STOPPED. no", "DRIFTING. a little"):
+            with self.subTest(text=text):
+                checks.write_text(f"Drift check 2030-06-01T10:00Z at abc, 1 sessions logged: {text}\n")
+                self.assertIn("a drift check line in checks.md cannot be read", self.reasons())
+
+    def test_positive_control_stop_closes_until_a_review(self):
+        self.bet(kind="small", logged=1)
+        self.verdict("STOP", "the same case again")
+        current = self.state()
+        self.assertFalse(current["open"])
+        self.assertEqual(current["needs_review"], ["the last drift check said STOP"])
+        bets.append_event(self.harness, "b1", "Review", "continue with a new plan", now=self.now)
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_positive_control_two_drifts_in_five_close_the_bet(self):
+        self.bet(kind="small", sessions="5")
+        gates = self.harness / "board" / "gates.json"
+        gates.write_text(json.dumps({"small_bet_sessions": 50}))
+        self.bet(kind="small", sessions="50")
+        for verdict, opened in (("DRIFT", True), ("ON TRACK", True), ("ON TRACK", True), ("ON TRACK", True),
+                                ("ON TRACK", True), ("DRIFT", True), ("ON TRACK", True), ("DRIFT", False)):
+            self.log()
+            self.verdict(verdict)
+            self.assertEqual(self.state()["open"], opened, (self.state()["verdicts"], self.reasons()))
+        self.assertIn("2 of the last 5 drift checks said DRIFT", self.reasons())
+        bets.append_event(self.harness, "b1", "Review", "narrowed the bet", now=self.now)
+        self.assertTrue(self.state()["open"], self.reasons())
+        self.assertEqual(self.state()["verdicts"], [])
+
+    def test_the_line_records_time_commit_and_sessions(self):
+        self.bet(kind="small", logged=2)
+        line = self.verdict("ON TRACK", "two\nlines  of reason")
+        self.assertEqual(line, "Drift check 2030-06-15T12:00Z at none, 2 sessions logged: "
+                               "ON TRACK. two lines of reason")
+        checks = (self.harness / "board" / "bets" / "b1" / "checks.md").read_text()
+        self.assertTrue(checks.endswith(line + "\n"))
+        self.assertIn("## Standing corrections", checks)
+
+
+class CommandTest(Base):
+    def test_check_exit_status_follows_the_gate(self):
+        self.bet()
+        done = self.tool("check", "b1")
+        self.assertEqual(done.returncode, 1)
+        self.assertTrue(done.stdout.startswith("CLOSED b1 (main, active, 0 of 5 sessions)"), done.stdout)
+        self.assertIn("- the human has not signed this main bet off", done.stdout)
+        self.assertEqual(self.tool("sign", "b1", "--by", "A Human").returncode, 0)
+        done = self.tool("check", "b1")
+        self.assertEqual((done.returncode, done.stdout), (0, "OPEN   b1 (main, active, 0 of 5 sessions)\n"))
+        self.assertNotEqual(self.tool("check", "no-such-bet").returncode, 0)
+
+    def test_harness_may_be_named_before_or_after_the_command(self):
+        self.bet(kind="small")
+        script = str(ROOT / "tools" / "bets.py")
+        for args in (["--harness", str(self.harness), "check", "b1"], ["check", "b1", "--harness", str(self.harness)]):
+            done = subprocess.run([sys.executable, script, *args], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_verdict_words(self):
+        self.bet(kind="small", logged=1)
+        for word in ("on-track", "ON_TRACK", "drift", "Stop"):
+            self.assertEqual(self.tool("verdict", "b1", word, "a reason").returncode, 0, word)
+        for word in ("fine", "ok", "continue"):
+            self.assertEqual(self.tool("verdict", "b1", word, "a reason").returncode, 2, word)
+        self.assertNotEqual(self.tool("verdict", "b1", "drift", " ").returncode, 0)
+        self.assertEqual(self.state()["verdicts"], ["ON TRACK", "ON TRACK", "DRIFT", "STOP"])
+
+    def test_list_names_every_bet(self):
+        self.assertEqual(self.tool("list").stdout, "no bets yet\n")
+        self.bet("b1", kind="small")
+        self.bet("b2")
+        listed = json.loads(self.tool("list", "--json").stdout)
+        self.assertEqual([(entry["id"], entry["open"]) for entry in listed], [("b1", True), ("b2", False)])
+        text = self.tool("list").stdout
+        self.assertIn("OPEN   b1", text)
+        self.assertIn("CLOSED b2", text)
+
+    def test_the_tools_leave_nothing_behind(self):
+        self.bet(kind="small")
+        before = sorted(str(p) for p in self.harness.rglob("*"))
+        self.tool("check", "b1")
+        self.tool("list")
+        self.assertEqual(sorted(str(p) for p in self.harness.rglob("*")), before)
+
+
+class SinceTest(Base):
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True).stdout
+
+    def test_since_is_the_last_checked_commit_or_the_one_that_added_the_card(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "install")
+        self.bet(kind="small")
+        self.assertEqual(self.tool("since", "b1").returncode, 1)          # the card was never committed
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "card")
+        added = self.git("rev-parse", "--short=12", "HEAD").strip()
+        self.log()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "session")
+        self.assertEqual(self.tool("since", "b1").stdout.strip(), added)
+        seen = self.git("rev-parse", "--short=12", "HEAD").strip()
+        self.assertEqual(self.tool("verdict", "b1", "on-track", "fine").returncode, 0)
+        self.assertEqual(self.tool("since", "b1").stdout.strip(), seen)
+        self.assertIn(f" at {seen}, 1 sessions logged: ON TRACK. fine",
+                      (self.harness / "board" / "bets" / "b1" / "checks.md").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

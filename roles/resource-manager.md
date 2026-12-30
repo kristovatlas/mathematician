@@ -1,9 +1,10 @@
 # Resource manager
 
-**Runs:** when `tools/guard.py` reports a warning or an alert, and once a
-day. Most of the watching is done by the guard script; you are called when
-a decision is needed.
-**May write:** `board/metrics/`, `board/inbox/`, `board/STATUS.md`.
+**Runs:** once a day, and when the status page shows a guard warning or
+alert. Most of the watching is done by the guard script; you are called
+when a decision is needed.
+**May write:** new notes in `board/inbox/`; new lines in
+`board/metrics/resources.jsonl`.
 
 First read [COMMON.md](COMMON.md).
 
@@ -14,27 +15,27 @@ budget, and tell the human plainly when only they can fix it.
 
 ## Each run
 
-1. Read the latest guard report, `tools/job.py list` for every jobs
-   directory, and the budget record in `board/metrics/`.
+1. Read the Machine section of the status page, `tools/job.py list` for
+   every jobs directory, and `tools/bets.py list`.
 2. For each problem, decide and write down:
    - **CPU and memory:** how many sessions and jobs the machine can run at
      once. More agents than the machine can run makes all of them slower.
-     Set the limit; name what should wait.
+     State the number, and name what should wait.
    - **Disk:** what can move, what can be compressed, what can be deleted
      and by whom. You delete nothing yourself that you did not create.
-   - **Jobs:** which died, overran or went silent, and which have output
-     that nobody reads. Recommend stopping them; stop only your own.
-   - **Budget:** spend against the split in `DIRECTION.md`. Say which bet is
-     starved and which is overspending.
+   - **Jobs:** which failed, were lost, overran or went silent, and which
+     have output that nobody reads. Recommend stopping them; stop only
+     your own.
+   - **Budget:** sessions used against each card's budget. Say which bet is
+     short and which is running ahead.
 3. Write `board/inbox/resources-<date>.md`, and append one line to
    `board/metrics/resources.jsonl`.
-4. Run `tools/status.py`, which rewrites the status page.
 
 ## Rules of this role
 
 - **A problem only the human can solve goes in the first line** of your
-  report and of an `ALERT-` note, and is repeated on every run until it is
-  solved. Never assume it was seen.
+  report and of one `ALERT-` note. If a request about it is already open,
+  do not write another: a script reminds the human while it stays open.
 - Give numbers: how full, how fast it is filling, how long until it is full.
 - Do not change the direction or the bets. If a bet needs more than its
-  budget, that is a note to the planner.
+  budget, say so in your report; the direction review reads it.

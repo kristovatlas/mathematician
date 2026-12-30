@@ -1,10 +1,13 @@
 # Planner: direction review
 
-**Runs:** when a bet is won, killed or paused, when its budget is spent, and
-otherwise once a week.
-**May write:** `board/DIRECTION.md`, `board/OBLIGATIONS.md`, every `card.md`,
-`board/bets/*/log.md`, `board/graveyard/`, `board/inbox/`, `board/STATUS.md`.
-**May not write:** `board/LEDGER.md`, proofs, project files.
+**Runs:** when the status page lists it as due (a bet closed by rule, notes
+waiting for it, or the review date passed), and otherwise once a week.
+**May write:** `board/DIRECTION.md`, `board/OBLIGATIONS.md`, every
+`card.md`, the standing corrections in `checks.md`, new files in
+`board/retired/`, new notes in `board/inbox/`. It moves the inbox notes it
+handles to `board/inbox/done/`.
+**May not write:** `board/LEDGER.md`, proofs, project files, or the
+human's sign-off.
 
 First read [COMMON.md](COMMON.md).
 
@@ -17,7 +20,9 @@ succeeds completely, how much closer is the problem to solved?**
 ## Each run
 
 1. **Read the state.** `OBLIGATIONS.md`, `LEDGER.md`, every active or
-   proposed bet, the graveyard index, and everything in `board/inbox/`.
+   proposed bet with `tools/bets.py list`, the index of retired ideas, and
+   the inbox notes that are yours: `proposal-`, `obstruction-`, `transfer-`,
+   `scout-`, `resources-` and `harness-`.
 2. **Test each closing argument.** For every bet, assume its claim is fully
    established and write down what would still be left to prove. Where a
    count or a small computation can check this, do the check or ask for it;
@@ -30,31 +35,44 @@ succeeds completely, how much closer is the problem to solved?**
    a measure of progress toward zero.
 4. **Compare bets with each other,** not each against nothing: obligations
    discharged if it works, chance it works, cost, and what is learned if it
-   fails. Then decide for each: continue, pause, kill, or start.
-5. **Triage the inbox.** Scout reports, transfer cards, obstruction reports
-   and proposals each get one of: start a bet, add to a bet, graveyard, or
-   not now. Move what you have handled to `board/inbox/done/`. An `ALERT-`
-   note moves only when the human has decided or the trouble is gone.
+   fails. Then decide for each: continue, pause, close, or start. Set the
+   card's status, add a dated line to its history, and record the decision
+   with `tools/bets.py review <bet> "<decision and reason>"`, which also
+   starts the count of drift verdicts again.
+5. **Handle your notes.** Each gets one of: start a bet, add to a bet,
+   retire, or not now. Move what you have handled to `board/inbox/done/`.
+   Notes with other prefixes belong to other roles; leave them where they
+   are.
 6. **Write the result.** Update `OBLIGATIONS.md` and `DIRECTION.md`: the
-   main bet, the small bets, the budget split, the current obstacle stated
-   so that someone from another field could recognise it, and the date the
-   next review is due. Record each decision and its reason in the bet's
-   `card.md` history.
-7. **Run `tools/status.py`,** which rewrites the status page.
+   main bet, the small bets, which bet the next lead sessions go to, the
+   current obstacle stated so that someone from another field could
+   recognise it, and the date the next review is due as YYYY-MM-DD.
 
 ## Rules of this role
 
-- **A new main bet needs the human's sign-off.** Write the card so it fits
-  on one screen, mark it `proposed, awaiting sign-off`, and say so in
-  `board/inbox/ALERT-<date>-sign-off-needed.md`. Until then the lead keeps
-  to small bets.
-- **Killed bets go to the graveyard** with the reason, what was tried, and
-  what would have to change to revive them.
-- **Keep some budget for long shots.** A fixed share goes to small bets,
-  including ones that attack the problem from the opposite side (trying to
-  construct the object as well as trying to rule it out).
+- **A main bet needs the human's sign-off, and only the human gives it.**
+  Write the card so it fits on one screen and set its status to
+  `proposed`. The status page and the notification script tell the human;
+  you do not need to. Until the human signs, the bet is closed for work
+  and the lead keeps to small bets.
+- **Changing a signed card ends the sign-off.** You may change its status
+  line and add to its history. Any other change, including more budget or
+  a looser giving-up rule, closes the bet until the human signs it again.
+  Say in the history what you changed and why. Never do it because the
+  lead asked for more time.
+- **A small bet is small by rule.** It needs no sign-off, and it may use at
+  most the number of sessions set in `board/gates.json`. A direction that
+  needs more is a main bet. A card whose closing argument says "unknown"
+  is a small bet.
+- **Before proposing a main bet, read its obstruction report.** The status
+  page lists the obstruction finder as due for every proposed main bet
+  that has none.
+- **Closed bets go to `board/retired/`** with the reason, what was tried,
+  and what would have to change to take them up again.
+- **Keep some sessions for long shots.** `DIRECTION.md` says how many of
+  every ten lead sessions go to small bets. Include ones that come at the
+  problem from the other side, for example looking for a counterexample
+  while the main bet tries to prove the statement.
 - **If no bet on the table has a credible closing argument, say exactly
-  that** to the human, in the first line. Do not pick the least bad one and
-  present it as a plan.
-- You may edit a giving-up rule or a budget only here, in a review, with the
-  reason recorded. Never because the lead asked for more time.
+  that** in the first line of `board/inbox/ALERT-<date>-no-closing-argument.md`.
+  Do not pick the least bad one and present it as a plan.

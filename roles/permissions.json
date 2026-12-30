@@ -1,82 +1,105 @@
 {
   "adjacent-problems": {
+    "every_days": 3,
     "project_files": true,
     "write": [
-      "board/inbox/*"
+      "add:board/inbox/*"
     ]
   },
   "briefer": {
+    "every_days": 1,
     "project_files": false,
     "write": [
       "board/BRIEF.md",
-      "board/STATUS.md"
+      "add:board/inbox/*"
     ]
   },
   "direction-review": {
+    "every_days": 7,
+    "handles": [
+      "proposal-",
+      "obstruction-",
+      "transfer-",
+      "scout-",
+      "resources-",
+      "harness-"
+    ],
     "project_files": false,
     "write": [
       "board/DIRECTION.md",
       "board/OBLIGATIONS.md",
-      "board/bets/*",
-      "board/graveyard/*",
-      "board/inbox/*",
-      "board/STATUS.md"
+      "board/bets/*/card.md",
+      "add:board/bets/*/log.md",
+      "board/bets/*/checks.md",
+      "grow:board/retired/*",
+      "add:board/inbox/*"
     ]
   },
   "drift-check": {
     "project_files": false,
     "write": [
-      "board/bets/*/log.md",
-      "board/DIRECTION.md",
-      "board/inbox/*",
-      "board/STATUS.md"
+      "grow:board/bets/*/checks.md",
+      "add:board/inbox/*"
     ]
   },
   "harness-evaluator": {
+    "every_days": 7,
     "project_files": false,
     "write": [
-      "board/inbox/*"
+      "add:board/inbox/*"
     ]
   },
   "lead": {
+    "handles": [
+      "verdict-"
+    ],
     "project_files": true,
     "write": [
-      "board/bets/*/log.md",
-      "board/inbox/*"
+      "grow:board/bets/*/log.md",
+      "add:board/inbox/*"
     ]
   },
   "literature-scout": {
+    "every_days": 7,
+    "handles": [
+      "watch-"
+    ],
     "project_files": false,
     "write": [
-      "board/inbox/*"
+      "add:board/inbox/*"
     ]
   },
   "literature-watch": {
+    "every_days": 1,
     "project_files": false,
     "write": [
-      "board/inbox/*",
-      "board/metrics/*"
+      "add:board/inbox/*",
+      "grow:board/metrics/watch.jsonl"
     ]
   },
-  "obstruction-hunter": {
+  "obstruction-finder": {
     "project_files": true,
     "write": [
-      "board/inbox/*"
+      "add:board/inbox/*"
     ]
   },
   "resource-manager": {
+    "every_days": 1,
     "project_files": false,
     "write": [
-      "board/metrics/*",
-      "board/inbox/*",
-      "board/STATUS.md"
+      "add:board/inbox/*",
+      "grow:board/metrics/resources.jsonl"
     ]
   },
   "verifier": {
-    "project_files": true,
+    "handles": [
+      "verify-"
+    ],
+    "project_files": false,
     "write": [
-      "board/LEDGER.md",
-      "board/inbox/*"
+      "grow:board/LEDGER.md",
+      "board/checks/**",
+      "add:board/inbox/*"
     ]
   }
 }

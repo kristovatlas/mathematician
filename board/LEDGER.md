@@ -1,15 +1,18 @@
 # Ledger of results
 
-> Written only by the verifier. Append-only: a correction is a new dated
-> entry that names the entry it corrects and everything that depended on it.
+> Written only by the verifier. It only grows: a correction is a new dated
+> row that names the row it replaces and everything that depended on it.
 
 > Status is one of:
-> - claimed: stated by the lead, not yet checked
-> - checked: computations rerun and proof read by the verifier
-> - verified: checked, with independent reimplementation of every
->   computation that bears weight
-> Label each result as proved here, certified here, replicated here, or
-> from the literature, and name the source.
+> - verified: statement, dependencies and proof examined in full, every
+>   computation rerun, and an independent second implementation of every
+>   computation the result rests on. Only this counts as a result.
+> - checked: the same, except that an independent second implementation
+>   is still missing. Say which.
+> - refuted: a flaw the result does not survive. Kept so nobody builds on it.
+> Origin is one of: proved in this project, established by a computation
+> here, reproduced here from someone else's work, or taken from the
+> literature. Name the source.
 
 | Id | Statement | Status | Origin | Depends on | Evidence | Verified by, date |
 |---|---|---|---|---|---|---|

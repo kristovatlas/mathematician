@@ -1,32 +1,29 @@
 # Direction
 
-> Written only by the planner roles and the human. Every role reads this
-> first. The lead works on the main bet named here and nothing else.
+> Written only by the direction review and the human. Every role reads
+> this first.
 
 Last direction review:
-Next review due:
+Next review due:      > as YYYY-MM-DD; the status page lists the review as due after it
 
 ## Main bet
 
-> Bet id, one line on what it is, status, budget left.
+> Bet id and one line on what it is. Whether it is open for work, and how
+> much of its budget is left, is on the status page.
 
 ## Small bets
 
 > Exploration, each with its own card and a small budget.
 
-## Budget split for this period
+## Where the next lead sessions go
 
-Main bet: __%   Small bets: __%   Verification and landing: __%   Scouts and upkeep: __%
+> Which bet the lead is started on. Of every ten lead sessions: main bet __, small bets __.
 
 ## The current obstacle
 
 > One paragraph, stated so that someone from another field could recognise
-> it. Not "we are stuck on case 7" but the kind of thing that is needed: a
+> it. Not "we are stuck on case C" but the kind of thing that is needed: a
 > bound on what, for which kind of object, given which properties.
-
-## Standing corrections
-
-> Newest first. The lead reads these at the start of every session.
 
 ## Not now
 

@@ -5,23 +5,32 @@
 
 Run it from cron every few minutes. It checks:
 
-    disk       space left on each configured path
+    disk       space and file slots left on each configured path
     memory     memory available, swap in use, time stalled on memory
     load       runnable processes per CPU
-    jobs       jobs started with job.py that died, overran or went silent
+    jobs       jobs started with job.py that failed, were lost, overran or
+               went silent
     processes  long computations whose output nobody can read any more
-    repo       work that has not landed: untracked files, unpushed commits
+    repo       work that has not landed: uncommitted files, stashes,
+               commits that are on no remote
 
-Exit status: 0 all clear, 1 warning, 2 alert. A check that cannot run on
-this system is printed as "skip", never silently passed. The guard reports;
-it never stops a process or deletes a file.
+Exit status: 0 all clear, 1 warning, 2 alert. A check that this system
+cannot run is reported as "skip": it is printed unless --quiet is given,
+always written to the log, and shown on the status page. Something you
+configured that cannot be checked (a path that is not a repository, a
+jobs directory that does not exist) is a warning, never a skip. The guard
+reports; it never stops a process or deletes a file.
 
 --notify tells the human of an alert by the method chosen at install (see
-notify.py), each kind of alert at most once per reminder period. --on-alert
-runs COMMAND with the report on standard input when the result is an alert.
+notify.py): each new trouble once, and again every reminder period while
+it lasts. --on-alert runs COMMAND with the report on standard input when
+the result is an alert.
 
-Paths in the config file are taken relative to that file. Standard library
-only.
+Limits are {"warn": x, "alert": y}; give one and the other keeps its
+default. Paths in the config file are taken relative to that file. A disk
+may carry "must_be_mount": true, so that a volume that is not attached is
+an alert and its mount point is not measured in its place. Standard
+library only.
 """
 import argparse
 import json
@@ -34,7 +43,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import textio  # noqa: E402
 import job  # noqa: E402
 import notify  # noqa: E402
 
@@ -44,19 +55,26 @@ DEFAULTS = {
     "disks": [{"path": "."}],
     "disk_used_pct": {"warn": 80, "alert": 90},
     "disk_free_gib": {"warn": 20, "alert": 5},
+    "disk_critical": {"used_pct": 98, "free_gib": 1},
     "mem_available_pct": {"warn": 15, "alert": 5},
     "swap_used_pct": {"warn": 50, "alert": 90},
     "mem_stall_pct": {"warn": 10, "alert": 30},
     "load_per_cpu": {"warn": 2.0, "alert": 4.0},
     "repos": [],
-    "untracked_files": {"warn": 50, "alert": 500},
+    "uncommitted_files": {"warn": 50, "alert": 500},
     "unlanded_days": {"warn": 3, "alert": 7},
     "jobs_dirs": [],
-    "silent_minutes": 40,
+    "silent_minutes": 45,
     "no_reader_cpu_hours": 0.5,
     "unregistered_cpu_hours": None,
     "unregistered_ignore": [],
 }
+LIMITS = ("disk_used_pct", "disk_free_gib", "mem_available_pct", "swap_used_pct", "mem_stall_pct",
+          "load_per_cpu", "uncommitted_files", "unlanded_days")
+PER_ITEM = {"disks": {"path": None, "used_pct": "disk_used_pct", "free_gib": "disk_free_gib", "must_be_mount": None},
+            "repos": {"path": None, "uncommitted_files": "uncommitted_files", "unlanded_days": "unlanded_days"}}
+LOG_BYTES = 2 * 2**20       # the log is cut back to its last LOG_LINES lines when it passes this
+LOG_LINES = 2000
 
 
 def finding(level, check, message, **data):
@@ -81,26 +99,38 @@ def worst(*levels):
 
 
 def check_disks(cfg):
+    if not cfg["disks"]:
+        yield finding("skip", "disk", "no disk is configured, so none is watched")
     for disk in cfg["disks"]:
         path = disk["path"]
         try:
+            if disk.get("must_be_mount") and not os.path.ismount(path):
+                yield finding("alert", "disk", f"{path}: nothing is mounted here", id=path)
+                continue
             usage = shutil.disk_usage(path)
+            slots = os.statvfs(path) if hasattr(os, "statvfs") else None
         except OSError as exc:
-            yield finding("alert", "disk", f"{path}: cannot read ({exc})")
+            yield finding("alert", "disk", f"{path}: cannot read ({exc})", id=path)
             continue
         used_pct = 100.0 * usage.used / max(usage.used + usage.free, 1)
         free_gib = usage.free / 2**30
-        pct_limits = disk.get("used_pct", cfg["disk_used_pct"])
-        free_limits = disk.get("free_gib", cfg["disk_free_gib"])
-        level = worst(grade(used_pct, pct_limits),
-                      grade(free_gib, free_limits, higher_is_worse=False))
-        yield finding(level, "disk", f"{path}: {used_pct:.0f}% used, {free_gib:.1f} GiB free",
+        level = worst(grade(used_pct, disk["used_pct"]), grade(free_gib, disk["free_gib"], higher_is_worse=False))
+        message = f"{path}: {used_pct:.0f}% used, {free_gib:.1f} GiB free"
+        if slots is not None and slots.f_files:
+            files_pct = 100.0 * (slots.f_files - slots.f_favail) / slots.f_files
+            level = worst(level, grade(files_pct, disk["used_pct"]))
+            if grade(files_pct, disk["used_pct"]) != "ok":
+                message += f", {files_pct:.0f}% of its file slots used"
+        critical = (used_pct >= cfg["disk_critical"]["used_pct"] or free_gib <= cfg["disk_critical"]["free_gib"])
+        if critical:
+            level, message = "alert", message + ": NEARLY FULL, work will start to fail"
+        yield finding(level, "disk", message, id=path, critical=critical,
                       used_pct=round(used_pct, 1), free_gib=round(free_gib, 2))
 
 
 def read_meminfo(proc="/proc"):
     values = {}
-    for line in Path(proc, "meminfo").read_text().splitlines():
+    for line in Path(proc, "meminfo").read_text(encoding="utf-8").splitlines():
         key, _, rest = line.partition(":")
         number = rest.split()
         if number and number[0].isdigit():
@@ -124,7 +154,7 @@ def check_memory(cfg, proc="/proc"):
         yield finding(grade(used, cfg["swap_used_pct"]), "swap",
                       f"{used:.0f}% of {swap_total / 2**20:.1f} GiB in use", used_pct=round(used, 1))
     try:
-        text = Path(proc, "pressure", "memory").read_text()
+        text = Path(proc, "pressure", "memory").read_text(encoding="utf-8")
         stall = float(re.search(r"^some .*?avg60=([0-9.]+)", text, re.M).group(1))
     except (OSError, AttributeError):
         yield finding("skip", "memory stall", f"not checked: {proc}/pressure/memory unavailable")
@@ -146,23 +176,32 @@ def check_load(cfg):
 
 
 def check_jobs(cfg):
+    if not cfg["jobs_dirs"]:
+        yield finding("skip", "jobs", "no jobs directory is configured, so jobs are not watched")
     for jobs_dir in cfg["jobs_dirs"]:
         if not Path(jobs_dir).is_dir():
-            yield finding("warn", "jobs", f"{jobs_dir}: jobs directory does not exist")
+            yield finding("warn", "jobs", f"{jobs_dir}: jobs directory does not exist", id=jobs_dir)
             continue
         jobs = job.list_jobs(jobs_dir, silent_minutes=cfg["silent_minutes"])
         running = 0
         for entry in jobs:
-            if entry["state"] in ("died", "unreadable"):
+            if entry["state"] in ("lost", "unreadable"):
                 yield finding("alert", "jobs",
                               f"{entry['id']} {entry['state']}: no result was recorded; "
-                              f"look at {entry['dir']} and run 'job.py close'", job=entry["id"])
+                              f"look at {entry['dir']} and run 'job.py close'", job=entry["id"], id=entry["id"])
+            elif entry["state"] == "failed":
+                yield finding("alert", "jobs",
+                              f"{entry['id']} failed: it ended with status {entry.get('exit')}; "
+                              f"look at {entry['dir']}/output.log and run 'job.py close'",
+                              job=entry["id"], id=entry["id"])
             elif entry["state"] == "running":
                 running += 1
-                for flag in entry["flags"]:
-                    hours = entry["seconds"] / 3600
-                    yield finding("warn", "jobs", f"{entry['id']} is {flag} after {hours:.1f} h",
-                                  job=entry["id"], flag=flag)
+                flags = [flag for flag in entry["flags"] if flag != "long"]
+                if flags:
+                    hours = (entry["seconds"] or 0) / 3600
+                    yield finding("alert" if "long" in entry["flags"] else "warn", "jobs",
+                                  f"{entry['id']} is {', '.join(flags)} after {hours:.1f} h",
+                                  job=entry["id"], id=entry["id"], flags=flags)
         yield finding("ok", "jobs", f"{jobs_dir}: {len(jobs)} jobs, {running} running")
 
 
@@ -177,7 +216,7 @@ def scan_processes(proc="/proc"):
         try:
             if base.stat().st_uid != uid:
                 continue
-            text = (base / "stat").read_text()
+            text = (base / "stat").read_text(encoding="utf-8")
         except OSError:
             continue
         fields = text.rsplit(")", 1)[1].split()
@@ -205,7 +244,7 @@ def pipe_ends(proc="/proc"):
                 target = os.readlink(Path(proc, entry, "fd", name))
                 if not target.startswith("pipe:["):
                     continue
-                info = Path(proc, entry, "fdinfo", name).read_text()
+                info = Path(proc, entry, "fdinfo", name).read_text(encoding="utf-8")
             except OSError:
                 continue
             match = re.search(r"^flags:\s*([0-7]+)", info, re.M)
@@ -241,7 +280,15 @@ def check_processes(cfg, proc="/proc"):
                 lost += 1
                 yield finding("warn", "processes",
                               f"pid {p['pid']} ({p['comm']}) has used {p['cpu_hours']:.1f} CPU-hours "
-                              f"and nothing reads its output{caveat}", pid=p["pid"], kind="no reader")
+                              f"and nothing reads its output{caveat}", pid=p["pid"], kind="no reader",
+                              id=str(p["pid"]))
+                continue
+            if target.endswith(" (deleted)"):
+                lost += 1
+                yield finding("warn", "processes",
+                              f"pid {p['pid']} ({p['comm']}) has used {p['cpu_hours']:.1f} CPU-hours "
+                              f"and writes its output to a file that has been deleted",
+                              pid=p["pid"], kind="deleted output", id=str(p["pid"]))
                 continue
         limit = cfg["unregistered_cpu_hours"]
         if (limit is not None and p["cpu_hours"] >= limit and p["sid"] not in registered
@@ -249,59 +296,122 @@ def check_processes(cfg, proc="/proc"):
             yield finding("warn", "processes",
                           f"pid {p['pid']} ({p['comm']}) has used {p['cpu_hours']:.1f} CPU-hours "
                           f"outside job.py", pid=p["pid"], kind="unregistered")
-    yield finding("ok", "processes", f"{seen} processes inspected, {lost} with unread output")
+    yield finding("ok", "processes", f"{seen} processes inspected, {lost} whose output is lost. "
+                                     f"Only the standard output is looked at.")
 
 
 def git(path, *args):
-    done = subprocess.run(["git", "-C", str(path), *args], capture_output=True, timeout=120, check=True)
+    done = subprocess.run(["git", "--no-optional-locks", "-C", str(path), "-c", "core.quotePath=false", *args],
+                          capture_output=True, timeout=120, check=True)
     return done.stdout.decode("utf-8", "surrogateescape")
 
 
 def check_repos(cfg, now=None):
+    """Work that exists only on this machine. Ages are a lower bound: a file
+    counts from when it was last written, and a commit from when it was
+    first written, so touching a file makes it look newer."""
     now = time.time() if now is None else now
+    if not cfg["repos"]:
+        yield finding("skip", "repo", "no repository is configured, so unlanded work is not watched")
     for repo in cfg["repos"]:
         path = repo["path"]
         try:
             top = Path(git(path, "rev-parse", "--show-toplevel").strip())
-            entries = git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all").split("\0")
+            entries = [e for e in git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all").split("\0")
+                       if len(e) > 3 and not e.startswith("!! ")]
             remotes = git(top, "remote").split()
-            unpushed = git(top, "log", "--branches", "--not", "--remotes", "--format=%ct").split() if remotes else []
+            has_head = subprocess.run(["git", "-C", str(top), "rev-parse", "-q", "--verify", "HEAD"],
+                                      capture_output=True, timeout=60).returncode == 0
+            local = git(top, "log", "HEAD", "--branches", "--not", "--remotes", "--format=%at").split() \
+                if has_head else []
+            stashes = git(top, "log", "-g", "--format=%ct", "refs/stash").split() \
+                if subprocess.run(["git", "-C", str(top), "rev-parse", "-q", "--verify", "refs/stash"],
+                                  capture_output=True, timeout=60).returncode == 0 else []
         except (OSError, subprocess.SubprocessError) as exc:
-            yield finding("skip", "repo", f"{path}: not checked: git failed ({exc})")
+            yield finding("warn", "repo", f"{path}: NOT CHECKED: git could not read it "
+                                          f"({type(exc).__name__})", id=path)
             continue
-        untracked = [e[3:] for e in entries if e.startswith("?? ")]
         ages = []
-        for name in untracked:
+        for entry in entries:
             try:
-                ages.append((now - (top / name).lstat().st_mtime) / 86400)
+                ages.append((now - (top / entry[3:]).lstat().st_mtime) / 86400)
             except OSError:
                 pass
-        oldest_file = max(ages, default=0.0)
-        oldest_commit = max(((now - int(t)) / 86400 for t in unpushed), default=0.0)
-        level = worst(grade(len(untracked), repo.get("untracked_files", cfg["untracked_files"])),
-                      grade(max(oldest_file, oldest_commit), repo.get("unlanded_days", cfg["unlanded_days"])))
-        pushed = (f"{len(unpushed)} unpushed commits, oldest {oldest_commit:.1f} days" if remotes
-                  else "no remote, so nothing is backed up")
-        yield finding(level, "repo",
-                      f"{path}: {len(untracked)} untracked files, oldest {oldest_file:.1f} days; {pushed}",
-                      untracked=len(untracked), unpushed=len(unpushed))
+        oldest = max(ages, default=0.0)
+        oldest_commit = max(((now - int(t)) / 86400 for t in local), default=0.0)
+        oldest_stash = max(((now - int(t)) / 86400 for t in stashes), default=0.0)
+        level = worst(grade(len(entries), repo["uncommitted_files"]),
+                      grade(max(oldest, oldest_commit, oldest_stash), repo["unlanded_days"]))
+        message = f"{path}: {len(entries)} uncommitted files, oldest {oldest:.1f} days"
+        if stashes:
+            message += f"; {len(stashes)} stashed, oldest {oldest_stash:.1f} days"
+        if remotes:
+            message += f"; {len(local)} commits on no remote, oldest {oldest_commit:.1f} days"
+        else:
+            level = worst(level, "warn")
+            message += f"; NO REMOTE: {len(local)} commits exist only on this machine"
+        yield finding(level, "repo", message, id=path, uncommitted=len(entries), unpushed=len(local))
+
+
+def limits(name, given, default):
+    """A {"warn": x, "alert": y} setting laid over its default."""
+    if not isinstance(given, dict) or set(given) - {"warn", "alert"}:
+        raise SystemExit(f"{name}: expected {{\"warn\": number, \"alert\": number}}, with no other names")
+    for key, value in given.items():
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise SystemExit(f"{name}: {key} must be a number or null")
+    return dict(default, **given)
+
+
+def settings(given=None, base=None, where="settings"):
+    """The defaults with `given` laid over them: checked, with every limit
+    filled in and every path made absolute against `base`."""
+    given = {} if given is None else given
+    base = Path.cwd() if base is None else Path(base)
+    cfg = json.loads(json.dumps(DEFAULTS))
+    if not isinstance(given, dict):
+        raise SystemExit(f"{where}: expected an object of settings")
+    unknown = sorted(set(given) - set(DEFAULTS))
+    if unknown:
+        raise SystemExit(f"{where}: unknown settings {unknown}")
+    for name, value in given.items():
+        if name in LIMITS:
+            cfg[name] = limits(name, value, DEFAULTS[name])
+        elif name == "disk_critical":
+            if not isinstance(value, dict) or set(value) - set(DEFAULTS[name]):
+                raise SystemExit(f"{name}: expected only {sorted(DEFAULTS[name])}")
+            cfg[name] = dict(DEFAULTS[name], **value)
+        else:
+            cfg[name] = json.loads(json.dumps(value))
+    for name in ("disks", "repos", "jobs_dirs", "unregistered_ignore"):
+        if not isinstance(cfg[name], list):
+            raise SystemExit(f"{name}: expected a list")
+    for name, allowed in PER_ITEM.items():
+        for item in cfg[name]:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str) or set(item) - set(allowed):
+                raise SystemExit(f"{name}: each entry needs a \"path\" and may have only {sorted(allowed)}")
+            item["path"] = str((base / item["path"]).resolve())
+            for key, default in allowed.items():
+                if default:
+                    item[key] = limits(f"{name}: {key}", item.get(key, {}), cfg[default])
+    if not all(isinstance(d, str) for d in cfg["jobs_dirs"]):
+        raise SystemExit("jobs_dirs: expected a list of paths")
+    cfg["jobs_dirs"] = [str((base / d).resolve()) for d in cfg["jobs_dirs"]]
+    for name in ("silent_minutes", "no_reader_cpu_hours"):
+        if isinstance(cfg[name], bool) or not isinstance(cfg[name], (int, float)) or not cfg[name] >= 0:
+            raise SystemExit(f"{name}: expected a number, 0 or more")
+    return cfg
 
 
 def load_config(path):
-    cfg = json.loads(json.dumps(DEFAULTS))
     if path is None:
-        return cfg
+        return settings()
     path = Path(path)
-    given = json.loads(path.read_text())
-    unknown = sorted(set(given) - set(DEFAULTS))
-    if unknown:
-        raise SystemExit(f"{path}: unknown settings {unknown}")
-    cfg.update(given)
-    base = path.resolve().parent
-    for item in cfg["disks"] + cfg["repos"]:
-        item["path"] = str(base / item["path"])
-    cfg["jobs_dirs"] = [str(base / d) for d in cfg["jobs_dirs"]]
-    return cfg
+    try:
+        given = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{path}: cannot be read as settings: {exc}")
+    return settings(given, path.resolve().parent, str(path))
 
 
 def run_checks(cfg):
@@ -309,9 +419,41 @@ def run_checks(cfg):
     for check in (check_disks, check_memory, check_load, check_jobs, check_processes, check_repos):
         try:
             findings.extend(check(cfg))
-        except Exception as exc:  # a broken check must be seen, not swallowed
-            findings.append(finding("alert", check.__name__, f"the check itself failed: {exc!r}"))
+        except Exception as exc:  # a check that fails must be seen, not swallowed
+            findings.append(finding("alert", check.__name__.replace("check_", ""),
+                                    f"the check itself failed: {exc!r}"))
     return findings
+
+
+def write_log(path, findings):
+    """Append one line, and keep the file from growing without end."""
+    path = Path(path)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"ts": job.now_iso(), "level": report(findings)[0], "findings": findings}) + "\n")
+    if path.is_file() and path.stat().st_size > LOG_BYTES:
+        kept = path.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_LINES:]
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def tell_human(harness, findings):
+    """One message for the alerts: new ones at once, lasting ones again each
+    reminder period. Never raises: the guard's own result must stand."""
+    alerts = [f for f in findings if f["level"] == "alert"]
+    kinds = sorted({f["check"] for f in alerts})
+    keys = sorted({f"guard:{f['check']}:{f.get('id', '')}" + (":critical" if f.get("critical") else "")
+                   for f in alerts})
+    try:
+        contact = notify.load(harness)
+        message = "Needs a look: " + ", ".join(kinds) + "."
+        if contact.get("detail") == "full":
+            message += "".join(f"\n- {f['check']}: {f['message']}" for f in alerts[:10])
+        notify.send(harness, f"{contact['label']}: machine alert", message,
+                    priority=5 if any(f.get("critical") for f in alerts) else 4,
+                    kind="alert", keys=keys, prefix="guard:")
+    except (notify.NotifyError, SystemExit, OSError) as exc:
+        print(f"guard: could not tell the human: {exc}", file=sys.stderr)
 
 
 def report(findings):
@@ -325,6 +467,7 @@ def report(findings):
 
 
 def main(argv=None):
+    textio.safe_output()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config")
     parser.add_argument("--log", help="append one JSON line per run to this file")
@@ -336,25 +479,17 @@ def main(argv=None):
     parser.add_argument("--quiet", action="store_true", help="print only when something is wrong")
     args = parser.parse_args(argv)
     findings = run_checks(load_config(args.config))
+    if args.log:
+        try:
+            write_log(args.log, findings)
+        except OSError as exc:      # most likely a full disk: say so, and still tell the human
+            findings.append(finding("alert", "log", f"{args.log}: the guard cannot write its own record ({exc})",
+                                    id=args.log))
     overall, text = report(findings)
     if overall != "ok" or not args.quiet:
         print(text)
-    if args.log:
-        with open(args.log, "a") as handle:
-            handle.write(json.dumps({"ts": job.now_iso(), "level": overall, "findings": findings}) + "\n")
     if overall == "alert" and args.notify:
-        harness = notify.harness_dir(args.harness)
-        alerts = [f for f in findings if f["level"] == "alert"]
-        kinds = sorted({f["check"] for f in alerts})
-        contact = notify.load(harness)
-        message = "Machine alert: " + ", ".join(kinds) + "."
-        if contact.get("detail") == "full":
-            message += "".join(f"\n- {f['check']}: {f['message']}" for f in alerts[:10])
-        try:
-            notify.send(harness, f"{contact['label']}: machine alert", message, priority=4,
-                        kind="alert", keys=[f"guard:{kind}" for kind in kinds])
-        except notify.NotifyError as exc:
-            print(f"guard: could not tell the human: {exc}", file=sys.stderr)
+        tell_human(notify.harness_dir(args.harness), findings)
     if overall == "alert" and args.on_alert:
         try:
             subprocess.run(shlex.split(args.on_alert), input=text.encode(), timeout=60, check=True)

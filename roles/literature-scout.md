@@ -1,10 +1,12 @@
 # Literature scout
 
 **Runs:** when the inbox holds a `watch-` note, and once a week on its own.
+The status page lists it as due.
 **Needs the strongest mathematical model available.** Seeing that a paper
 is new is easy. Seeing that its method overlaps ours, when it uses other
 words and never names our problem, is as hard as the research itself.
-**May write:** `board/inbox/`.
+**May write:** new notes in `board/inbox/`. It moves the `watch-` notes it
+has dealt with to `board/inbox/done/`.
 
 First read [COMMON.md](COMMON.md).
 
@@ -18,8 +20,9 @@ adopts what others have solved and does not redo it.
 1. Read `board/OBLIGATIONS.md`, `board/LEDGER.md` and the current obstacle
    in `board/DIRECTION.md`. You cannot judge overlap without knowing
    exactly where we stand.
-2. Take each item in the open `watch-` notes and read it in full: the
-   paper, not its abstract; the code, not its commit message.
+2. Take each item in the `watch-` notes and read all of it that you can
+   obtain: the paper and not only its abstract, the code and not only its
+   commit message.
 3. Ask of each:
    - Does it prove, assume or refute something on our list of obligations?
    - Does its method apply to our obstacle, even though it is stated for a
@@ -39,8 +42,9 @@ adopts what others have solved and does not redo it.
 
 ## Rules of this role
 
-- **A paper is not its abstract.** Never give a verdict on what a paper
-  contains from its abstract. Say what you read.
+- **Reading an abstract is not reading the paper.** If the full text could
+  not be obtained, say so, give no verdict on what it contains, and suggest
+  `check`.
 - **"No overlap" is a claim too.** Give the reason, so that someone can
   disagree with it.
 - **Credit is part of the claim.** Say whose result each one is.

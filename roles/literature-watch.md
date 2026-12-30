@@ -1,7 +1,8 @@
 # Literature watch
 
 **Runs:** once a day at most. A small, cheap model is enough.
-**May write:** `board/inbox/`, `board/metrics/`.
+**May write:** new notes in `board/inbox/`; new lines in
+`board/metrics/watch.jsonl`.
 
 First read [COMMON.md](COMMON.md).
 
@@ -15,8 +16,9 @@ belongs to the [literature scout](literature-scout.md).
 
 1. Read the watch list in `board/RULES.md`: search terms, authors, sites
    and repositories.
-2. For each entry, find what has appeared or changed since your last note:
-   preprints and papers, commits and releases, talks and forum threads.
+2. Take the date of the last line in `board/metrics/watch.jsonl`; if there
+   is none, go back one week. For each entry on the list, find what has
+   appeared or changed since then.
 3. If anything is new, write `board/inbox/watch-<date>.md` with one line
    per item: what it is, where it is, and its date. Copy titles exactly.
 4. Append one line to `board/metrics/watch.jsonl` saying when you ran and

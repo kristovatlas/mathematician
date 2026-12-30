@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""The gates on a bet, worked out from the board by rule.
+
+    bets.py list [--json]                     every bet and whether it is open
+    bets.py check BET                         may the lead work on it now?
+    bets.py sign BET --by NAME                the human signs the card as it reads now
+    bets.py verdict BET ON-TRACK|DRIFT|STOP REASON    the drift check's verdict
+    bets.py review BET DECISION               the direction review's decision
+    bets.py since BET                         the commit the last drift check saw
+
+"check" prints OPEN and exits 0, or prints CLOSED with every reason and
+exits 1. A bet is open for work only if all of these hold:
+
+    - the card's status is "active"
+    - a main bet carries the human's sign-off, and the card has not changed
+      since then (its status line and its history section may change)
+    - a small bet's session budget is within the limit for small bets
+    - the session budget is set and not spent, and the end date has not passed
+    - the newest drift check did not say STOP, and fewer than two of the
+      last five said DRIFT; a direction review starts that count again
+    - fewer than the allowed number of sessions have gone without a drift
+      check
+
+A session is one "## " entry in the bet's log.md. The limits and the
+sign-offs are kept in board/gates.json, which no role may write: "sign" is
+for the human, or for a session acting on the human's direct word.
+"verdict" and "review" append one line to the bet's checks.md, with the
+time, the current commit and the number of sessions logged.
+
+Every command takes --harness DIR; by default the harness this script is
+in. Standard library only.
+"""
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import textio  # noqa: E402
+import board  # noqa: E402
+
+GATES = {"small_bet_sessions": 5, "unchecked_sessions": 2, "signed": {}}
+VERDICTS = ("ON TRACK", "DRIFT", "STOP")
+WINDOW, DRIFTS = 5, 2
+EVENT = re.compile(r"^(Drift check|Review) (\S+) at (\S+), (\d+) sessions? logged: (.*)$", re.M)
+
+
+def load_gates(harness):
+    path = Path(harness) / "board" / "gates.json"
+    gates = json.loads(json.dumps(GATES))
+    if path.exists():
+        try:
+            given = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise SystemExit(f"{path}: not valid JSON: {exc}")
+        if not isinstance(given, dict) or set(given) - set(GATES):
+            raise SystemExit(f"{path}: expected only the settings {sorted(GATES)}")
+        gates.update(given)
+    for name in ("small_bet_sessions", "unchecked_sessions"):
+        if not isinstance(gates[name], int) or isinstance(gates[name], bool) or gates[name] < 1:
+            raise SystemExit(f"{path}: {name} must be a whole number, 1 or more")
+    if not isinstance(gates["signed"], dict):
+        raise SystemExit(f"{path}: signed must be an object")
+    return gates
+
+
+def covered(card):
+    """The card without its history section: the part a sign-off covers, and
+    the only part the gates read."""
+    kept, history = [], False
+    for line in card.replace("\r\n", "\n").split("\n"):
+        if line.startswith("## "):
+            history = line[3:].strip().lower() == "history"
+        if not history:
+            kept.append(line.rstrip())
+    return "\n".join(kept)
+
+
+def digest(card):
+    """A fingerprint of everything on a card that a sign-off covers: all of
+    it except the status line and the history."""
+    kept = [line for line in covered(card).split("\n") if not line.startswith("Status:")]
+    return hashlib.sha256(("\n".join(kept).strip() + "\n").encode("utf-8")).hexdigest()
+
+
+def bet_ids(harness):
+    folder = Path(harness) / "board" / "bets"
+    if not folder.is_dir():
+        return []
+    return sorted(p.name for p in folder.iterdir() if p.name != "TEMPLATE" and (p / "card.md").is_file())
+
+
+def whole_number(text):
+    match = re.fullmatch(r"\s*(\d+)\s*", text)
+    return int(match.group(1)) if match else None
+
+
+def state(harness, bet, now=None, gates=None):
+    """Everything the gates need to know about one bet, and the reasons it
+    is closed for work, if any."""
+    now = time.time() if now is None else now
+    gates = load_gates(harness) if gates is None else gates
+    folder = Path(harness) / "board" / "bets" / bet
+    card = board.read(folder / "card.md")
+    if not card:
+        raise SystemExit(f"no bet '{bet}': {folder / 'card.md'} is missing or empty")
+    sessions = re.findall(r"^## (.+)$", board.read(folder / "log.md"), re.M)
+    fields = covered(card)              # a line in the history section sets nothing
+    status = board.field(fields, "Status").lower()
+    kind = board.field(fields, "Kind").lower()
+    kind = "main" if kind.startswith("main") else "small" if kind.startswith("small") else kind
+    budget = whole_number(board.field(fields, "Sessions"))
+    until = board.field(fields, "Until")
+    title = re.sub(rf"^Bet {re.escape(bet)}:\s*", "", board.first_line(card))
+
+    events = [{"what": m.group(1), "when": m.group(2), "commit": m.group(3), "sessions": int(m.group(4)),
+               "text": m.group(5).strip()} for m in EVENT.finditer(board.read(folder / "checks.md"))]
+    since_review = events[max((i for i, e in enumerate(events) if e["what"] == "Review"), default=-1) + 1:]
+    verdicts = [next((v for v in VERDICTS if e["text"].startswith(v + ".")), "?")
+                for e in since_review if e["what"] == "Drift check"]
+    unchecked = max(0, len(sessions) - (events[-1]["sessions"] if events else 0))
+
+    record = gates["signed"].get(bet)
+    if not isinstance(record, dict) or not record.get("card"):
+        signed = "no"
+    else:
+        signed = "yes" if record["card"] == digest(card) else "changed"
+
+    closed, review = [], []
+    if "?" in verdicts:
+        review.append("a drift check line in checks.md cannot be read")
+    if status != "active":
+        closed.append(f'the card\'s status is "{status or "not set"}", not "active"')
+    if kind == "main":
+        if signed == "no":
+            closed.append("the human has not signed this main bet off")
+        elif signed == "changed":
+            closed.append("the card was changed after the human signed it off")
+    elif kind == "small":
+        if budget is not None and budget > gates["small_bet_sessions"]:
+            closed.append(f"a small bet may use at most {gates['small_bet_sessions']} sessions and this card "
+                          f"asks for {budget}; more needs a main bet and the human's sign-off")
+    else:
+        closed.append("the card does not say whether this is a main or a small bet")
+    if budget is None:
+        closed.append("the card sets no session budget")
+    elif len(sessions) >= budget:
+        review.append(f"the budget is spent: {len(sessions)} of {budget} sessions")
+    if until:
+        try:
+            last_day = time.strptime(until, "%Y-%m-%d")
+        except ValueError:
+            closed.append(f'the end date "{until}" is not a date written as YYYY-MM-DD')
+        else:
+            if time.gmtime(now)[:3] > last_day[:3]:
+                review.append(f"the end date {until} has passed")
+    if verdicts and verdicts[-1] == "STOP":
+        review.append("the last drift check said STOP")
+    if verdicts[-WINDOW:].count("DRIFT") >= DRIFTS:
+        review.append(f"{verdicts[-WINDOW:].count('DRIFT')} of the last {len(verdicts[-WINDOW:])} "
+                      f"drift checks said DRIFT")
+    drift_due = []
+    if unchecked >= gates["unchecked_sessions"]:
+        drift_due.append(f"{unchecked} sessions have had no drift check")
+
+    return {"id": bet, "title": title, "status": status or "(not set)", "kind": kind or "-",
+            "sessions": len(sessions), "budget": budget, "until": until, "signed": signed,
+            "signed_by": (record or {}).get("by", "") if signed != "no" else "",
+            "last_entry": sessions[-1] if sessions else "-",
+            "last_verdict": verdicts[-1] if verdicts else "-", "verdicts": verdicts,
+            "unchecked": unchecked, "last_commit": next((e["commit"] for e in reversed(events)
+                                                         if e["what"] == "Drift check"), ""),
+            # why it is closed, split by who can open it again
+            "closed": closed + review + drift_due, "needs_review": review if status == "active" else [],
+            "open": not (closed or review or drift_due)}
+
+
+def head(harness):
+    try:
+        done = subprocess.run(["git", "-C", str(harness), "rev-parse", "--short=12", "HEAD"],
+                              capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return "none"
+    return done.stdout.decode().strip() if done.returncode == 0 and done.stdout.strip() else "none"
+
+
+def append_event(harness, bet, what, text, now=None):
+    current = state(harness, bet, now=now)
+    path = Path(harness) / "board" / "bets" / bet / "checks.md"
+    when = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() if now is None else now))
+    line = f"{what} {when} at {head(harness)}, {current['sessions']} sessions logged: {board.one_line(text)}"
+    before = board.read(path) or f"# Checks on bet {bet}\n\n## Standing corrections\n\n## Verdicts\n\n"
+    path.write_text(before + ("" if before.endswith("\n") else "\n") + line + "\n", encoding="utf-8")
+    return line
+
+
+def sign(harness, bet, by, now=None):
+    if not board.one_line(by):
+        raise SystemExit("--by needs the name of the human who signs")
+    card = board.read(Path(harness) / "board" / "bets" / bet / "card.md")
+    if not card:
+        raise SystemExit(f"no bet '{bet}'")
+    gates = load_gates(harness)
+    gates["signed"][bet] = {"by": board.one_line(by), "card": digest(card),
+                            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))}
+    path = Path(harness) / "board" / "gates.json"
+    path.write_text(json.dumps(gates, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return gates["signed"][bet]
+
+
+def since(harness, bet):
+    """The commit the newest drift check looked at; failing that, the commit
+    that added the card."""
+    current = state(harness, bet)
+    if current["last_commit"] and current["last_commit"] != "none":
+        return current["last_commit"]
+    card = Path(harness) / "board" / "bets" / bet / "card.md"
+    try:
+        done = subprocess.run(["git", "-C", str(harness), "log", "--diff-filter=A", "--format=%H", "--", str(card)],
+                              capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    found = done.stdout.decode().split()
+    return found[-1][:12] if done.returncode == 0 and found else ""
+
+
+def describe(current):
+    budget = "no budget" if current["budget"] is None else f"{current['sessions']} of {current['budget']} sessions"
+    line = f"{current['id']} ({current['kind']}, {current['status']}, {budget})"
+    if current["open"]:
+        return f"OPEN   {line}"
+    return f"CLOSED {line}\n" + "\n".join(f"       - {reason}" for reason in current["closed"])
+
+
+def main(argv=None):
+    textio.safe_output()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--harness", help="where the harness is installed; default: this script's parent")
+    sub_ = parser.add_subparsers(dest="action", required=True)
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--harness", default=argparse.SUPPRESS)
+    sub = type("Sub", (), {"add_parser": staticmethod(lambda name: sub_.add_parser(name, parents=[shared]))})
+    listing = sub.add_parser("list")
+    listing.add_argument("--json", action="store_true")
+    sub.add_parser("check").add_argument("bet")
+    signing = sub.add_parser("sign")
+    signing.add_argument("bet")
+    signing.add_argument("--by", required=True)
+    verdict = sub.add_parser("verdict")
+    verdict.add_argument("bet")
+    verdict.add_argument("verdict", type=lambda v: v.upper().replace("-", " ").replace("_", " "),
+                         choices=VERDICTS, metavar="ON-TRACK|DRIFT|STOP")
+    verdict.add_argument("reason")
+    review = sub.add_parser("review")
+    review.add_argument("bet")
+    review.add_argument("decision")
+    sub.add_parser("since").add_argument("bet")
+    args = parser.parse_args(argv)
+    harness = Path(args.harness).resolve() if args.harness else Path(__file__).resolve().parent.parent
+
+    if args.action == "list":
+        states = [state(harness, bet) for bet in bet_ids(harness)]
+        print(json.dumps(states, indent=1) if args.json else
+              "\n".join(describe(s) for s in states) or "no bets yet")
+        return 0
+    if args.action == "check":
+        current = state(harness, args.bet)
+        print(describe(current))
+        return 0 if current["open"] else 1
+    if args.action == "sign":
+        record = sign(harness, args.bet, args.by)
+        print(f"bet {args.bet} signed off by {record['by']} as it reads now (card {record['card'][:12]}).")
+        print("A later change to the card, other than its status line and history, ends this sign-off.")
+        return 0
+    if args.action == "verdict":
+        if not board.one_line(args.reason):
+            raise SystemExit("a verdict needs its reason")
+        print(append_event(harness, args.bet, "Drift check", f"{args.verdict}. {args.reason}"))
+        return 0
+    if args.action == "review":
+        if not board.one_line(args.decision):
+            raise SystemExit("a review line needs the decision and its reason")
+        print(append_event(harness, args.bet, "Review", args.decision))
+        return 0
+    found = since(harness, args.bet)
+    if not found:
+        print(f"no drift check on record and the card of '{args.bet}' has never been committed", file=sys.stderr)
+        return 1
+    print(found)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -158,8 +158,8 @@ class ProblemsTest(unittest.TestCase):
     def test_no_role_may_change_the_election(self):
         permissions = json.loads((ROOT / "roles" / "permissions.json").read_text())
         for role in permissions:
-            self.assertEqual(check_writes.violations(["board/models.json"], role, permissions, ""),
-                             ["board/models.json"], role)
+            self.assertIsNotNone(check_writes.judge("board/models.json", permissions[role], "",
+                                                    lambda path: True, lambda path: True), role)
 
 
 if __name__ == "__main__":

@@ -1,176 +1,207 @@
 #!/usr/bin/env python3
-"""Write the status page: what needs the human, what has happened, and
-where things stand.
+"""Write the status page: what needs the human, which roles are due, what
+has happened, and where things stand.
 
     status.py [--harness DIR] [--out FILE] [--html FILE] [--days N]
     status.py checkin [--harness DIR]
+    status.py queue [--harness DIR]
 
-The page is built by rule from the board and from git. No model writes it,
-so it cannot be talked into reporting progress. The default output is
-board/STATUS.md, which any Markdown viewer or code host renders. --html
-also writes one self-contained HTML file. "--out -" prints the page.
+The page is laid out by rule from the board and from git; no model writes
+it. What it shows is still what the roles wrote on the board: the script
+counts and arranges, it does not judge whether a result is true. The
+default output is board/STATUS.md, which any Markdown viewer or code host
+renders. --html also writes one self-contained HTML file. "--out -" prints
+the page.
 
-"Since your last check-in" compares the board now with the board at the
-moment you last ran "status.py checkin". With no check-in on record, or
-with --days N, the page looks back N days (7 by default).
+"checkin" records the board as it is now. "Since your last check-in" then
+compares the board with that record, line by line. With no check-in on
+record, or with --days N, the page compares with the last commit made
+more than N days ago (7 by default).
+
+"queue" prints only the roles that are due, one per line, as
+role<TAB>reason, for a scheduler to read.
 
 Standard library only.
 """
 import argparse
 import calendar
+import difflib
 import html
 import json
+import math
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import textio  # noqa: E402
+import bets  # noqa: E402
 import guard  # noqa: E402
 import job  # noqa: E402
 import models  # noqa: E402
 import notify  # noqa: E402
+from board import field, first_line, one_line, read, read_json, sections, stamp  # noqa: E402
 
 DEFAULT_DAYS = 7
 GUARD_STALE_MINUTES = 30
 LIST_LIMIT = 15
-
-
-def read(path):
-    try:
-        return Path(path).read_text(errors="replace")
-    except OSError:
-        return ""
-
-
-def read_json(path):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return None
-
-
-def stamp(ts):
-    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+FILE_BYTES = 2**20
+NOT_BOARD = ("STATUS.md", "metrics/guard.jsonl", "metrics/notify-state.json", "metrics/notifications.jsonl",
+             "metrics/checkin.json")
 
 
 def ago(seconds):
     return notify.span(seconds) + " ago"
 
 
-def plain(text):
-    """Board text without the template's instruction lines."""
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith(">")]
-    return "\n".join(lines).strip()
-
-
-def sections(text):
-    """Bodies of the '## ' sections of a Markdown file, by heading."""
-    found, name, body = {}, None, []
-    for line in text.splitlines():
-        if line.startswith("## "):
-            if name is not None:
-                found[name] = plain("\n".join(body))
-            name, body = line[3:].strip(), []
-        elif name is not None:
-            body.append(line)
-    if name is not None:
-        found[name] = plain("\n".join(body))
-    return found
-
-
-def field(text, name):
-    """The value of a 'Name: value' line; empty if it still holds the
-    template's hint or list of choices."""
-    match = re.search(rf"^{re.escape(name)}:[ \t]*(.*)$", text, re.M)
-    if not match:
-        return ""
-    value = match.group(1).split(">")[0].strip()
-    return "" if "|" in value else value
-
-
-def first_line(text):
-    for line in text.splitlines():
-        line = line.strip().lstrip("#").strip()
-        if line and not line.startswith(">"):
-            return line
-    return ""
-
-
 def table_rows(text):
-    """Header and rows of the first Markdown table in a text."""
+    """Header and rows of the first Markdown table in a text. A cell may
+    hold an escaped bar."""
     rows = []
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("|") and not re.fullmatch(r"\|[\s:|-]+", line):
-            rows.append([cell.strip() for cell in line.strip("|").split("|")])
+            cells = re.split(r"(?<!\\)\|", line)[1:]
+            if cells and not cells[-1].strip():
+                cells = cells[:-1]
+            rows.append([cell.strip().replace("\\|", "|") for cell in cells])
     return (rows[0], rows[1:]) if rows else ([], [])
 
 
+def snapshot(board):
+    """The text of every file on the board, by path, without the page
+    itself and the tools' machine-local records."""
+    found = {}
+    board = Path(board)
+    for path in sorted(board.rglob("*")):
+        name = path.relative_to(board).as_posix()
+        if not path.is_file() or name in NOT_BOARD or name.endswith((".lock", ".tmp")):
+            continue
+        try:
+            found[name] = path.read_bytes()[:FILE_BYTES].decode("utf-8", "replace")
+        except OSError:
+            pass
+    return found
+
+
+def compare(old, new):
+    """What differs between two snapshots: a letter for each changed path
+    (A added, M changed, D removed), the lines added and how many removed."""
+    status, added, removed = {}, {}, {}
+    for name in sorted(set(old) | set(new)):
+        before, after = old.get(name), new.get(name)
+        if before == after:
+            continue
+        status[name] = "A" if before is None else "D" if after is None else "M"
+        left, right = (before or "").splitlines(), (after or "").splitlines()
+        plus, minus = [], 0
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
+            if tag in ("insert", "replace"):
+                plus += right[j1:j2]
+            if tag in ("delete", "replace"):
+                minus += i2 - i1
+        added[name], removed[name] = plus, minus
+    return {"status": status, "added": added, "removed": removed}
+
+
 class Repo:
-    """Read-only questions to git about the project the harness is in."""
+    """Questions to git about the project the harness is in. It changes
+    nothing and takes no lock."""
 
     def __init__(self, harness):
         self.top = None
-        try:
-            done = subprocess.run(["git", "-C", str(harness), "rev-parse", "--show-toplevel"],
-                                  capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            return
-        if done.returncode == 0 and self.run_in(done.stdout.decode().strip(), "rev-parse", "HEAD"):
-            self.top = Path(done.stdout.decode().strip())
+        found = self.run_in(harness, "rev-parse", "--show-toplevel")
+        if found and self.run_in(found.strip(), "rev-parse", "HEAD"):
+            self.top = Path(found.strip())
 
     @staticmethod
-    def run_in(top, *args):
+    def run_in(top, *args, stdin=None, raw=False):
         try:
-            done = subprocess.run(["git", "-C", str(top), *args], capture_output=True, timeout=120)
+            done = subprocess.run(["git", "--no-optional-locks", "-C", str(top), "-c", "core.quotePath=false", *args],
+                                  capture_output=True, timeout=120, input=stdin)
         except (OSError, subprocess.SubprocessError):
             return None
-        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+        if done.returncode != 0:
+            return None
+        return done.stdout if raw else done.stdout.decode("utf-8", "replace")
 
-    def run(self, *args):
-        return self.run_in(self.top, *args) or ""
+    def run(self, *args, **kwargs):
+        return self.run_in(self.top, *args, **kwargs) or (b"" if kwargs.get("raw") else "")
 
-    def changes(self, board, since):
-        """What differs in the board between the last commit made before
-        `since` and the files as they are now: a status letter and the
-        added lines for every path, relative to the board."""
+    def board_before(self, board, since):
+        """The board as it was in the last commit made before `since`."""
         rel = board.relative_to(self.top).as_posix()
         when = time.strftime("%Y-%m-%d %H:%M:%S +0000", time.gmtime(since))
         base = self.run("rev-list", "-1", f"--before={when}", "HEAD").strip()
-        commits = self.run("rev-list", "--count", f"{base}..HEAD" if base else "HEAD", "--", rel).strip()
+        if not base:                    # the repository is younger than that: count from its first commit
+            base = (self.run("rev-list", "--max-parents=0", "HEAD").split() or [""])[-1]
         if not base:
-            base = self.run("hash-object", "-t", "tree", "/dev/null").strip()
-        status, added = {}, {}
+            return {}
+        names = []
+        for entry in self.run("ls-tree", "-r", "-z", base, "--", rel).split("\0"):
+            meta, _, path = entry.partition("\t")
+            parts = meta.split()
+            if len(parts) == 3 and parts[1] == "blob" and path.startswith(rel + "/"):
+                names.append((parts[2], path[len(rel) + 1:]))
+        names = [(sha, name) for sha, name in names if name not in NOT_BOARD]
+        out = self.run("cat-file", "--batch", stdin="".join(sha + "\n" for sha, _ in names).encode(), raw=True)
+        found, at = {}, 0
+        for _, name in names:
+            end = out.find(b"\n", at)
+            header = out[at:end].split()
+            if end == -1 or len(header) != 3:
+                break
+            size = int(header[2])
+            found[name] = out[end + 1:end + 1 + min(size, FILE_BYTES)].decode("utf-8", "replace")
+            at = end + 1 + size + 1
+        return found
 
-        def inside(path):
-            return path[len(rel) + 1:] if path.startswith(rel + "/") else None
+    def role_commits(self):
+        """When each role last committed, from the 'Role:' line of commit messages."""
+        last = {}
+        for entry in self.run("log", "-n", "3000", "--grep=^Role:", "--format=%ct%x1f%B%x1e").split("\x1e"):
+            when, _, message = entry.strip().partition("\x1f")
+            named = re.findall(r"^Role:[ \t]*(\S+)[ \t]*$", message, re.M)
+            if named and when.isdigit():
+                last.setdefault(named[-1], int(when))
+        return last
 
-        for line in self.run("diff", "--name-status", "-M", base, "--", rel).splitlines():
-            parts = line.split("\t")
-            if len(parts) == 3 and inside(parts[2]):
-                status[inside(parts[2])] = "R"
-                if inside(parts[1]):
-                    status.setdefault(inside(parts[1]), "D")
-            elif len(parts) == 2 and inside(parts[1]):
-                status[inside(parts[1])] = parts[0][:1]
-        current = None
-        for line in self.run("diff", "--no-color", "--no-ext-diff", "-U0", "-M", base, "--", rel).splitlines():
-            if line.startswith("+++ "):
-                current = inside(line[6:]) if line.startswith("+++ b/") else None
-            elif line.startswith("+") and current is not None:
-                added.setdefault(current, []).append(line[1:])
-        for entry in self.run("status", "--porcelain=v1", "-z", "--untracked-files=all", "--", rel).split("\0"):
-            if entry.startswith("?? ") and inside(entry[3:]):
-                name = inside(entry[3:])
-                status[name] = "A"
-                added[name] = read(self.top / entry[3:]).splitlines()
-        return {"status": status, "added": added, "commits": int(commits or 0)}
+    def unnamed_commits(self, harness, since):
+        """Commits since `since` that change the harness and name no role."""
+        rel = harness.relative_to(self.top).as_posix()
+        paths = [rel] if rel != "." else ["board", "roles", "tools", "SOURCE.json"]
+        found = []
+        for entry in self.run("log", f"--since={int(since)}", "--no-merges", "--format=%h%x1f%s%x1f%B%x1e",
+                              "--", *paths).split("\x1e"):
+            parts = entry.strip().split("\x1f")
+            if len(parts) == 3 and not re.search(r"^Role:[ \t]*\S+[ \t]*$", parts[2], re.M):
+                found.append(f"{parts[0]} {one_line(parts[1])[:80]}")
+        return found
 
-    def first_seen(self, path):
-        out = self.run("log", "--diff-filter=A", "--format=%ct", "--", str(path)).split()
-        return int(out[-1]) if out else None
+
+def last_json_line(path):
+    """The last line of a file of JSON lines, read from its end."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            handle.seek(max(0, handle.tell() - 262144))
+            lines = handle.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        return value if isinstance(value, dict) else None
+    return None
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def gather(harness, now=None, days=None):
@@ -182,47 +213,50 @@ def gather(harness, now=None, days=None):
     data = {"now": now}
 
     checkin = read_json(board / "metrics" / "checkin.json")
-    if days is None and checkin and isinstance(checkin.get("ts"), (int, float)):
+    usable = (isinstance(checkin, dict) and number(checkin.get("ts")) and 0 < checkin["ts"] <= now + 86400)
+    current = snapshot(board)
+    if days is None and usable:
         data["since"], data["since_label"] = checkin["ts"], f"your last check-in ({ago(now - checkin['ts'])})"
+        before = checkin.get("files") if isinstance(checkin.get("files"), dict) else None
     else:
         span = days or DEFAULT_DAYS
         data["since"], data["since_label"] = now - span * 86400, f"the last {span:g} days"
         if days is None:
             data["since_label"] += " (no check-in on record)"
+        before = None
+    if before is None:
+        before = repo.board_before(board, data["since"]) if repo.top else None
+    data["changes"] = compare(before, current) if before is not None else None
+    data["board_is_new"] = before == {}
+    data["unnamed"] = repo.unnamed_commits(harness, data["since"]) if repo.top else []
 
-    bets = []
-    bets_dir = board / "bets"
-    for folder in sorted(bets_dir.iterdir()) if bets_dir.is_dir() else []:
-        card = read(folder / "card.md")
-        if folder.name == "TEMPLATE" or not card:
-            continue
-        log = read(folder / "log.md")
-        entries = re.findall(r"^## (.+)$", log, re.M)
-        verdicts = re.findall(r"^Drift check[^:\n]*:\s*(ON TRACK|DRIFT|STOP)", log, re.M)
-        title = re.sub(rf"^Bet {re.escape(folder.name)}:\s*", "", first_line(card))
-        bets.append({"id": folder.name, "title": title, "status": field(card, "Status") or "(not set)",
-                     "kind": field(card, "Kind") or "-", "signed": field(card, "Signed off by"),
-                     "sessions": len(entries), "last_entry": entries[-1] if entries else "-",
-                     "last_verdict": verdicts[-1] if verdicts else "-"})
-    data["bets"] = bets
+    data["problems"] = []
+    try:
+        gates = bets.load_gates(harness)
+        data["bets"] = [bets.state(harness, bet, now=now, gates=gates) for bet in bets.bet_ids(harness)]
+    except SystemExit as exc:
+        data["bets"] = []
+        data["problems"].append(str(exc))
 
     alerts = []
     for path in notify.open_alerts(harness):
-        seen = (repo.first_seen(path) if repo.top else None) or path.stat().st_mtime
-        alerts.append({"name": path.name, "line": first_line(read(path)), "age": now - seen})
+        try:
+            seen = path.stat().st_mtime
+        except OSError:
+            seen = now
+        alerts.append({"name": path.name, "line": first_line(read(path)), "age": max(0, now - seen)})
     data["alerts"] = alerts
-    data["unsigned"] = [b for b in bets if b["status"].lower().startswith("proposed")
-                        and b["kind"].lower() == "main" and not b["signed"]]
+    data["to_sign"] = [b for b in data["bets"] if b["kind"] == "main" and b["signed"] != "yes"
+                       and b["status"].startswith(("proposed", "active"))]
 
     direction = read(board / "DIRECTION.md")
     parts = sections(direction)
     data["direction"] = {"review_due": field(direction, "Next review due"),
-                         "main": parts.get("Main bet", ""), "obstacle": parts.get("The current obstacle", ""),
-                         "corrections": parts.get("Standing corrections", "")}
+                         "main": parts.get("Main bet", ""), "obstacle": parts.get("The current obstacle", "")}
 
     obligations = read(board / "OBLIGATIONS.md")
     data["obligations"] = [{"name": name, "status": field(body, "Status") or "(not set)"}
-                           for name, body in sections(obligations).items() if "<" not in name]
+                           for name, body in sections(obligations).items() if name != "O1. <statement>"]
 
     header, rows = table_rows(read(board / "LEDGER.md"))
     column = next((i for i, name in enumerate(header) if name.lower() == "status"), None)
@@ -232,39 +266,89 @@ def gather(harness, now=None, days=None):
         counts[value] = counts.get(value, 0) + 1
     data["ledger"] = {"rows": len(rows), "counts": counts}
 
-    data["changes"] = repo.changes(board, data["since"]) if repo.top else None
-
-    last = None
-    for line in read(board / "metrics" / "guard.jsonl").splitlines()[-1:]:
-        try:
-            last = json.loads(line)
-        except ValueError:
-            pass
-    data["guard"] = last
+    data["guard"] = last_json_line(board / "metrics" / "guard.jsonl")
     jobs = []
     try:
         config = guard.load_config(board / "guard.json" if (board / "guard.json").exists() else None)
         for jobs_dir in config["jobs_dirs"]:
             jobs.extend(job.list_jobs(jobs_dir))
-    except (SystemExit, ValueError, OSError):
-        pass
+    except (SystemExit, ValueError, OSError) as exc:
+        data["problems"].append(f"the guard's settings cannot be used: {exc}")
     data["jobs"] = jobs
 
-    contact = notify.load(harness)
-    sent = None
-    for line in read(board / "metrics" / "notifications.jsonl").splitlines()[-1:]:
-        try:
-            sent = json.loads(line)
-        except ValueError:
-            pass
-    data["contact"] = {"method": contact.get("method") or "(not chosen)", "last": sent,
-                       "errors": notify.problems(contact)[0]}
+    try:
+        contact = notify.load(harness)
+        errors = notify.problems(contact)[0]
+    except notify.NotifyError as exc:
+        contact, errors = {}, [str(exc)]
+    sent = last_json_line(board / "metrics" / "notifications.jsonl")
+    data["contact"] = {"method": contact.get("method") or "(not chosen)", "errors": errors,
+                       "last": {"ts": str(sent.get("ts", "?")), "result": str(sent.get("result", "?")).split(":")[0]}
+                       if sent else None}
 
-    election, roles = models.load(harness)
-    errors, warnings = models.problems(election, roles)
-    data["models"] = {"errors": errors, "warnings": warnings,
-                      "rows": [] if errors else [list(row) for row in models.rows(election, roles)]}
+    try:
+        election, roles = models.load(harness)
+        errors, warnings = models.problems(election, roles)
+        rows = [] if errors else [list(row) for row in models.rows(election, roles)]
+    except (SystemExit, ValueError, OSError, AttributeError, TypeError) as exc:
+        errors, warnings, rows = [f"board/models.json cannot be used: {exc}"], [], []
+    data["models"] = {"errors": errors, "warnings": warnings, "rows": rows}
+
+    table = read_json(harness / "roles" / "permissions.json")
+    data["roles"] = table if isinstance(table, dict) else {}
+    data["last_ran"] = repo.role_commits() if repo.top else {}
+    data["notes"] = {}
+    inbox = board / "inbox"
+    data["obstruction_notes"] = [p.name for folder in (inbox, inbox / "done") if folder.is_dir()
+                                 for p in folder.iterdir() if p.name.startswith("obstruction-")]
+    requests = set(notify.open_alerts(harness))
+    for path in sorted(inbox.iterdir()) if inbox.is_dir() else []:
+        if path.is_file() and path not in requests and path.name != "README.md":
+            try:
+                data["notes"][path.name] = max(0, now - path.stat().st_mtime)
+            except OSError:
+                pass
     return data
+
+
+def queue(data):
+    """Which roles have something to do, and why. [(role, reason)]"""
+    now, out = data["now"], []
+    for bet in data["bets"]:
+        if bet["open"]:
+            out.append(("lead", f"bet {bet['id']} is open for work "
+                                f"({bet['sessions']} of {bet['budget']} sessions used)"))
+        if bet["unchecked"] and bet["status"] == "active":
+            out.append(("drift-check", f"bet {bet['id']}: {bet['unchecked']} "
+                                       f"session{'s' if bet['unchecked'] != 1 else ''} without a drift check"))
+        for reason in bet["needs_review"]:
+            out.append(("direction-review", f"bet {bet['id']}: {reason}"))
+        if (bet["kind"] == "main" and bet["status"].startswith("proposed")
+                and not any(bet["id"] in name for name in data["obstruction_notes"])):
+            out.append(("obstruction-finder", f"main bet {bet['id']} is proposed and has no obstruction report"))
+    due = data["direction"]["review_due"]
+    try:
+        if due and time.gmtime(now)[:3] > time.strptime(due, "%Y-%m-%d")[:3]:
+            out.append(("direction-review", f"the review was due on {due}"))
+    except ValueError:
+        out.append(("direction-review", f'the review date "{one_line(due)}" is not written as YYYY-MM-DD'))
+    for role, rules in sorted(data["roles"].items()):
+        if not isinstance(rules, dict):
+            continue
+        prefixes = tuple(p for p in rules.get("handles", []) if isinstance(p, str))
+        mine = [age for name, age in data["notes"].items() if prefixes and name.startswith(prefixes)]
+        if mine:
+            out.append((role, f"{len(mine)} note{'s' if len(mine) != 1 else ''} waiting in the inbox, "
+                              f"the oldest for {notify.span(max(mine))}"))
+        every = rules.get("every_days")
+        if number(every) and every > 0:
+            last = data["last_ran"].get(role)
+            often = "daily" if every == 1 else f"every {every:g} days"
+            if last is None:
+                out.append((role, f"runs {often} and no commit names it yet"))
+            elif now - last > every * 86400:
+                out.append((role, f"runs {often} and last committed {ago(now - last)}"))
+    return out
 
 
 def limited(items):
@@ -279,64 +363,98 @@ def limited(items):
 def since_blocks(data):
     changes = data["changes"]
     if changes is None:
-        return [("p", "Not available: the harness is not inside a git repository with a commit, "
-                      "so there is nothing to compare with.")]
-    status, added = changes["status"], changes["added"]
-    new = lambda prefix: sorted(p for p, s in status.items() if s in ("A", "R") and p.startswith(prefix))  # noqa: E731
+        return [("p", "Not available: there is no check-in on record and the harness is not inside a git "
+                      "repository with a commit, so there is nothing to compare with.")]
+    status, added, removed = changes["status"], changes["added"], changes["removed"]
+    covered = set()
+
+    def paths(pattern, letters="AMD"):
+        found = sorted(p for p, s in status.items() if s in letters and re.fullmatch(pattern, p, re.S))
+        covered.update(found)
+        return found
+
     items = []
+    if data.get("board_is_new"):
+        items.append("The board did not exist at the start of this period, so all of it counts as new.")
+    first, others = table_rows("\n".join(added.get("LEDGER.md", [])))
+    rows = [row for row in ([first] if first else []) + others if row and row[0].lower() != "id"]
+    paths(r"LEDGER\.md")
+    by_status = {}
+    for row in rows:
+        value = row[2].lower() if len(row) > 2 else "?"
+        by_status[value] = by_status.get(value, 0) + 1
+    label = ", ".join(f"{n} {name}" for name, n in sorted(by_status.items())) or "none"
+    items.append((f"**Rows added to the ledger: {len(rows)}** ({label})", limited(" · ".join(row[:3]) for row in rows)))
+    if removed.get("LEDGER.md"):
+        items.append(f"**{removed['LEDGER.md']} ledger lines were removed or rewritten.** The ledger is meant "
+                     f"only to grow.")
 
-    ledger = [line for line in added.get("LEDGER.md", [])
-              if line.strip().startswith("|") and not re.fullmatch(r"\|[\s:|-]+", line.strip())
-              and not line.strip().lower().startswith("| id")]
-    items.append((f"**Results entered in the ledger: {len(ledger)}**",
-                  limited(" · ".join(c.strip() for c in row.strip().strip("|").split("|")[:3]) for row in ledger)))
-
-    sessions, verdicts = [], {}
-    for path, lines in sorted(added.items()):
-        match = re.fullmatch(r"bets/([^/]+)/log\.md", path)
-        if not match or match.group(1) == "TEMPLATE":
-            continue
-        for line in lines:
-            if line.startswith("## "):
-                sessions.append(f"{match.group(1)}: {line[3:].strip()}")
-            verdict = re.match(r"Drift check[^:\n]*:\s*(ON TRACK|DRIFT|STOP)", line)
-            if verdict:
-                verdicts[verdict.group(1)] = verdicts.get(verdict.group(1), 0) + 1
+    sessions, verdicts, reviews = [], {}, 0
+    for path in paths(r"bets/[^/]+/log\.md"):
+        bet = path.split("/")[1]
+        sessions += [f"{bet}: {line[3:].strip()}" for line in added.get(path, []) if line.startswith("## ")]
+        if removed.get(path) and status[path] == "M":
+            items.append(f"**{removed[path]} lines of the log of bet {bet} were removed or rewritten.**")
+    for path in paths(r"bets/[^/]+/checks\.md"):
+        for match in bets.EVENT.finditer("\n".join(added.get(path, []))):
+            if match.group(1) == "Review":
+                reviews += 1
+            else:
+                verdict = next((v for v in bets.VERDICTS if match.group(5).startswith(v + ".")), "unreadable")
+                verdicts[verdict] = verdicts.get(verdict, 0) + 1
     items.append((f"**Lead sessions logged: {len(sessions)}**", limited(sessions)))
-    if verdicts:
-        items.append("**Drift checks:** " + ", ".join(f"{n} {name.lower()}" for name, n in sorted(verdicts.items())))
-    else:
-        items.append("**Drift checks:** none recorded")
+    items.append("**Drift checks:** " + (", ".join(f"{n} {name.lower()}" for name, n in sorted(verdicts.items()))
+                                         or "none recorded")
+                 + (f"; direction reviews recorded: {reviews}" if reviews else ""))
 
-    for path, lines in sorted(added.items()):
-        match = re.fullmatch(r"bets/([^/]+)/card\.md", path)
-        if not match or match.group(1) == "TEMPLATE":
+    for path in paths(r"bets/[^/]+/card\.md"):
+        bet = path.split("/")[1]
+        if bet == "TEMPLATE":
             continue
-        if status.get(path) == "A":
-            items.append(f"**New bet:** {match.group(1)}: {first_line(chr(10).join(lines))}")
+        if status[path] == "A":
+            title = re.sub(rf"^Bet {re.escape(bet)}:\s*", "", first_line("\n".join(added.get(path, []))))
+            items.append(f"**New bet:** {bet}: {title}")
+        elif status[path] == "D":
+            items.append(f"**The card of bet {bet} was removed.**")
         else:
-            for line in lines:
-                if line.startswith("Status:"):
-                    items.append(f"**Bet {match.group(1)}** is now: {line[7:].strip()}")
+            now_status = [line[7:].strip() for line in added.get(path, []) if line.startswith("Status:")]
+            other = [line for line in added.get(path, []) if not line.startswith("Status:")]
+            if now_status:
+                items.append(f"**Bet {bet}** is now: {now_status[-1]}")
+            if other or removed.get(path, 0) > len(now_status):
+                items.append(f"**The card of bet {bet} was edited** ({len(other)} lines added or changed).")
 
-    raised = [p for p in new("inbox/ALERT-")]
-    resolved = [p for p in new("inbox/done/ALERT-")]
-    items.append(f"**Requests to you:** {len(raised)} raised and still open, {len(resolved)} resolved")
+    raised = paths(r"inbox/(?i:alert)[^/]*", "A")
+    closed = paths(r"inbox/(?i:alert)[^/]*", "D")
+    kept = {p.split("/")[-1] for p in paths(r"inbox/done/(?i:alert)[^/]*", "A")}
+    gone = [p.split("/")[-1] for p in closed if p.split("/")[-1] not in kept]
+    edited = [p.split("/")[-1] for p in paths(r"inbox/(?i:alert)[^/]*", "M")]
+    items.append(f"**Requests to you:** {len(raised)} raised and still open, {len(closed)} closed"
+                 + (f". **{len(gone)} of those left no record in inbox/done/:** {', '.join(limited(gone))}"
+                    if gone else ""))
+    if edited:
+        items.append((f"**Open requests to you that were edited after they were raised: {len(edited)}**",
+                      limited(edited)))
     kinds = {}
-    for path in new("inbox/"):
+    for path in paths(r"inbox/[^/]+", "A"):
         name = path.split("/")[-1]
-        if path.startswith("inbox/done/") or name.startswith("ALERT-") or name in ("README.md", ".gitkeep"):
-            continue
-        kind = name.split("-")[0]
-        kinds[kind] = kinds.get(kind, 0) + 1
+        if name not in ("README.md", ".gitkeep"):
+            kinds[name.split("-")[0]] = kinds.get(name.split("-")[0], 0) + 1
     if kinds:
         items.append("**Notes between roles:** " + ", ".join(f"{n} {kind}" for kind, n in sorted(kinds.items())))
-    buried = [p.split("/", 1)[1] for p in new("graveyard/") if not p.endswith("README.md")]
-    if buried:
-        items.append((f"**Ideas sent to the graveyard: {len(buried)}**", limited(buried)))
-    if status.get("DIRECTION.md") in ("M", "A"):
-        items.append("**The direction file changed.**")
-    items.append(f"Commits that touched the board: {changes['commits']}")
+    paths(r"inbox/[^/]+", "D")              # a note that was dealt with moves to inbox/done/
+    paths(r"inbox/done/.*", "A")
+    retired = [p.split("/", 1)[1] for p in paths(r"retired/.*", "A") if not p.endswith("README.md")]
+    if retired:
+        items.append((f"**Ideas retired: {len(retired)}**", limited(retired)))
+    words = {"A": "new", "M": "edited", "D": "removed"}
+    rest = [f"{path} ({words[status[path]]})" for path in sorted(status) if path not in covered
+            and not (data.get("board_is_new") and status[path] == "A")]
+    if rest:
+        items.append((f"**Other board files changed: {len(rest)}**", limited(rest)))
+    if data["unnamed"]:
+        items.append((f"**Commits that change the harness and name no role: {len(data['unnamed'])}.** "
+                      f"They pass as yours. Do you know them?", limited(data["unnamed"])))
     return [("ul", items)]
 
 
@@ -344,17 +462,42 @@ def build(data):
     """The page as a list of blocks, for either renderer."""
     now = data["now"]
     blocks = [("h1", "Status"),
-              ("p", f"Generated {stamp(now)}. Built by rule from the board; do not edit, it is overwritten.")]
+              ("p", f"Generated {stamp(now)}. Laid out by rule from the board; do not edit, it is overwritten.")]
 
     blocks.append(("h2", "Needs you"))
-    if not (data["alerts"] or data["unsigned"]):
+    needs = []
+    for bet in data["to_sign"]:
+        why = ("was changed after you signed it off" if bet["signed"] == "changed" else "is not signed off")
+        needs.append(f"Main bet **{bet['id']}** ({bet['title']}) {why}. To sign it as it reads now: "
+                     f"bets.py sign {bet['id']} --by YOUR-NAME")
+    guard_record = data["guard"] or {}
+    findings = [f for f in guard_record.get("findings", []) if isinstance(f, dict)] \
+        if isinstance(guard_record.get("findings"), list) else []
+    for entry in findings:
+        if entry.get("level") == "alert":
+            needs.append(f"Machine: **ALERT** {entry.get('check', '?')}: {entry.get('message', '')}")
+    if data["contact"]["errors"]:
+        needs.append("**No way to reach you is set up,** so nobody will be told when a decision is needed: "
+                     + "; ".join(data["contact"]["errors"]))
+    needs += [f"**Not ready:** {line}" for line in data["models"]["errors"]]
+    needs += [f"**A settings file cannot be used:** {line}" for line in data["problems"]]
+    if not (data["alerts"] or needs):
         blocks.append(("p", "Nothing is waiting for you."))
     if data["alerts"]:
         blocks.append(("table", ["Request", "Waiting", "First line"],
                        [[a["name"], notify.span(a["age"]), a["line"] or "-"] for a in data["alerts"]]))
-    if data["unsigned"]:
-        blocks.append(("ul", [f"Main bet **{b['id']}** ({b['title']}) is proposed and not signed off."
-                              for b in data["unsigned"]]))
+        blocks.append(("p", "Close a request with: notify.py close NAME --note \"what you decided\""))
+    if needs:
+        blocks.append(("ul", needs))
+
+    blocks.append(("h2", "Roles that are due"))
+    due = queue(data)
+    if due:
+        blocks.append(("table", ["Role", "Why", "Last commit by this role"],
+                       [[role, reason, ago(now - data["last_ran"][role]) if role in data["last_ran"] else "-"]
+                        for role, reason in due]))
+    else:
+        blocks.append(("p", "No role is due."))
 
     blocks.append(("h2", f"Since {data['since_label']}"))
     blocks += since_blocks(data)
@@ -366,14 +509,19 @@ def build(data):
     else:
         blocks.append(("ul", [f"**Main bet:** {direction['main'] or '(none named)'}",
                               f"**Next review due:** {direction['review_due'] or '(not set)'}",
-                              f"**Current obstacle:** {direction['obstacle'] or '(not stated)'}",
-                              f"**Standing corrections:** {direction['corrections'] or 'none'}"]))
+                              f"**Current obstacle:** {direction['obstacle'] or '(not stated)'}"]))
 
     blocks.append(("h2", "Bets"))
     if data["bets"]:
-        blocks.append(("table", ["Bet", "Kind", "Status", "Sessions", "Last drift check", "Last entry"],
-                       [[f"{b['id']}: {b['title']}", b["kind"], b["status"], str(b["sessions"]),
-                         b["last_verdict"], b["last_entry"]] for b in data["bets"]]))
+        signed = {"yes": "yes", "no": "no", "changed": "card changed since"}
+        blocks.append(("table", ["Bet", "Kind", "Status", "Sessions", "Signed off", "Last drift check",
+                                 "Open for work"],
+                       [[f"{b['id']}: {b['title']}", b["kind"], b["status"],
+                         f"{b['sessions']} of {b['budget'] if b['budget'] is not None else '?'}",
+                         signed[b["signed"]] + (f" ({b['signed_by']})" if b["signed_by"] else "")
+                         if b["kind"] == "main" else "not needed",
+                         b["last_verdict"], "yes" if b["open"] else "no: " + "; ".join(b["closed"])]
+                        for b in data["bets"]]))
     else:
         blocks.append(("p", "No bets yet."))
 
@@ -387,26 +535,28 @@ def build(data):
     ledger = data["ledger"]
     if ledger["rows"]:
         counts = ", ".join(f"{n} {name}" for name, n in sorted(ledger["counts"].items()))
-        blocks.append(("p", f"{ledger['rows']} result{'s' if ledger['rows'] != 1 else ''}: {counts}."))
+        blocks.append(("p", f"{ledger['rows']} row{'s' if ledger['rows'] != 1 else ''}: {counts}. "
+                            f"Only rows marked verified count as results."))
     else:
         blocks.append(("p", "No results in the ledger yet."))
 
     blocks.append(("h2", "Machine"))
     items = []
-    last = data["guard"]
-    if last is None:
+    if not data["guard"]:
         items.append("**The guard has left no record here.** Check that it is scheduled with --log.")
     else:
         try:
-            when = calendar.timegm(time.strptime(last["ts"], "%Y-%m-%dT%H:%M:%SZ"))
+            when = calendar.timegm(time.strptime(guard_record["ts"], "%Y-%m-%dT%H:%M:%SZ"))
         except (KeyError, TypeError, ValueError):
             when = None
-        late = when is not None and now - when > GUARD_STALE_MINUTES * 60
-        items.append((f"Guard: **{str(last.get('level', '?')).upper()}**"
-                      + (f", last ran {ago(now - when)}" if when is not None else "")
+        late = when is None or now - when > GUARD_STALE_MINUTES * 60
+        skipped = [str(f.get("check", "?")) for f in findings if f.get("level") == "skip"]
+        items.append((f"Guard: **{str(guard_record.get('level', '?')).upper()}**"
+                      + (f", last ran {ago(now - when)}" if when is not None else ", at a time that cannot be read")
                       + (". **That is old: is it still scheduled?**" if late else ""),
-                      [f"{f['level'].upper()} {f['check']}: {f['message']}"
-                       for f in last.get("findings", []) if f.get("level") in ("alert", "warn")]))
+                      [f"{str(f.get('level')).upper()} {f.get('check', '?')}: {f.get('message', '')}"
+                       for f in findings if f.get("level") in ("alert", "warn")]
+                      + ([f"Not checked on this machine: {', '.join(sorted(set(skipped)))}"] if skipped else [])))
     if data["jobs"]:
         states = {}
         for entry in data["jobs"]:
@@ -415,9 +565,11 @@ def build(data):
     contact = data["contact"]
     line = f"The human is reached by: **{contact['method']}**"
     if contact["errors"]:
-        line += ". **Not set up: nobody will be told when a decision is needed.**"
+        line += ". **Not set up.**"
+    elif contact["method"] == "none":
+        line += ". **Nobody is told when a decision is needed.**"
     elif contact["last"]:
-        line += f"; last message {contact['last'].get('ts', '?')}: {contact['last'].get('result', '?')}"
+        line += f"; last message {contact['last']['ts']}: {contact['last']['result']}"
     else:
         line += "; no message has been sent yet"
     items.append(line)
@@ -426,7 +578,7 @@ def build(data):
     blocks.append(("h2", "Who holds each role"))
     election = data["models"]
     if election["errors"]:
-        blocks.append(("ul", [f"**Not ready:** {line}" for line in election["errors"]]))
+        blocks.append(("p", "The election of models is not complete; see Needs you."))
     else:
         rows = [row + [""] * (5 - len(row)) for row in election["rows"]]
         blocks.append(("table", rows[0], rows[1:]))
@@ -435,21 +587,26 @@ def build(data):
 
 
 def to_markdown(blocks):
-    def cell(text):
-        return str(text).replace("|", "\\|").replace("\n", " ")
+    def text(value):
+        """Board text made safe to sit in a Markdown line: one line, and no
+        tag or link of its own."""
+        return one_line(value).replace("<", "&lt;").replace("[", "\\[").replace("](", "\\](")
+
+    def cell(value):
+        return text(value).replace("|", "\\|")
     out = []
     for block in blocks:
         kind = block[0]
         if kind in ("h1", "h2"):
-            out.append(("# " if kind == "h1" else "## ") + block[1])
+            out.append(("# " if kind == "h1" else "## ") + text(block[1]))
         elif kind == "p":
-            out.append(block[1])
+            out.append(text(block[1]))
         elif kind == "ul":
             lines = []
             for item in block[1]:
-                text, inner = item if isinstance(item, tuple) else (item, [])
-                lines.append("- " + " ".join(str(text).split("\n")))
-                lines += ["  - " + " ".join(str(entry).split("\n")) for entry in inner]
+                head, inner = item if isinstance(item, tuple) else (item, [])
+                lines.append("- " + text(head))
+                lines += ["  - " + text(entry) for entry in inner]
             out.append("\n".join(lines))
         elif kind == "table":
             lines = ["| " + " | ".join(cell(c) for c in block[1]) + " |",
@@ -470,8 +627,8 @@ td,th,h2{border-color:#444}}"""
 
 def to_html(blocks):
     def inline(text):
-        text = html.escape(str(text))
-        return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text).replace("\n", "<br>")
+        text = html.escape(one_line(text))
+        return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
     out = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
            '<meta name="viewport" content="width=device-width, initial-scale=1">',
            '<meta http-equiv="refresh" content="300">', "<title>Status</title>",
@@ -496,32 +653,41 @@ def to_html(blocks):
 
 
 def main(argv=None):
+    textio.safe_output()
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", nargs="?", choices=["checkin"])
+    parser.add_argument("action", nargs="?", choices=["checkin", "queue"])
     parser.add_argument("--harness", help="where the harness is installed; default: this script's parent")
     parser.add_argument("--out", help="where to write the Markdown page; '-' prints it; default board/STATUS.md")
     parser.add_argument("--html", help="also write the page as one HTML file")
     parser.add_argument("--days", type=float, help="look back this many days instead of to the last check-in")
     args = parser.parse_args(argv)
+    if args.days is not None and not (math.isfinite(args.days) and args.days > 0):
+        parser.error("--days must be a number above zero")
     harness = Path(args.harness).resolve() if args.harness else Path(__file__).resolve().parent.parent
     if args.action == "checkin":
         now = time.time()
         path = harness / "board" / "metrics" / "checkin.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"ts": now, "at": job.now_iso(now)}) + "\n")
-        print(f"checked in at {stamp(now)}. The status page now counts from here.")
+        path.write_text(json.dumps({"ts": now, "at": job.now_iso(now), "files": snapshot(harness / "board")})
+                        + "\n", encoding="utf-8")
+        print(f"checked in at {stamp(now)}. The status page now counts from the board as it is at this moment.")
         return 0
-    blocks = build(gather(harness, days=args.days))
+    data = gather(harness, days=args.days)
+    if args.action == "queue":
+        for role, reason in queue(data):
+            print(f"{role}\t{one_line(reason)}")
+        return 0
+    blocks = build(data)
     page = to_markdown(blocks)
     if args.out == "-":
         sys.stdout.write(page)
     else:
         target = Path(args.out) if args.out else harness / "board" / "STATUS.md"
-        target.write_text(page)
+        target.write_text(page, encoding="utf-8")
         print(f"wrote {target}")
     if args.html:
-        Path(args.html).write_text(to_html(blocks))
+        Path(args.html).write_text(to_html(blocks), encoding="utf-8")
         print(f"wrote {args.html}")
     return 0
 
