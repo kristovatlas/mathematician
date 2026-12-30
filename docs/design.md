@@ -1,0 +1,323 @@
+# Design
+
+## What goes wrong without a harness
+
+Each of these is a pattern seen in long agent-led research, and each has
+one mechanism here that answers it.
+
+| What goes wrong | Answer |
+|---|---|
+| The agent agrees to a direction, then drifts back to a side case. | The direction lives in a file the lead may not edit. Sessions are short and restart from the card. A drift check judges what was done, not what was promised, and two sessions without one close the bet. |
+| The checking role says "drift" again and again and nothing changes. | Verdicts are counted by a script. A STOP, or two DRIFT in the last five, closes the bet until the direction review decides. |
+| Work starts on a large direction the human never agreed to. | A main bet is closed until the human signs it with a command. The sign-off covers the card as it read then; a later change ends it. |
+| Progress is measured by a number that cannot reach the value that means done. | Every bet card must say why its measure can reach the end. The direction review tests that claim, and the obstruction finder looks for the reason it would not. Each log entry records the measure. |
+| Effort goes to removing one case out of very many. | The card's closing argument: if this fully succeeds, what is left? Each log entry says which cases the session touched, and the drift check asks whether it was one case again. |
+| A bet runs on with no end. | The budget is a number of sessions on the card. When the log holds that many, the bet closes until the direction review decides. |
+| Work piles up unreviewed in scratch directories. | Nothing counts until the verifier enters it in the ledger. The guard counts uncommitted files, stashes, and commits that are on no remote. |
+| A long computation finishes and its output is gone. | `job.py` sends output to a file and records the job. The guard reports jobs that failed, were lost or went quiet, and processes whose output nobody can read. |
+| The disk fills, or memory runs out, and nobody tells the human. | The guard is a script on a timer that messages the human, with a louder message when a disk is nearly full. Every role is told to raise trouble in the first line. |
+| A decision waits for the human, who does not know it. | Every request to the human is a file in the inbox, and a bet that needs signing counts too. A script sends a message when something new is waiting and one reminder a day while anything is. |
+| A request to the human is quietly closed by the role that raised it. | No role may change or remove an open request. Only the human closes one, and the status page lists any that disappeared without a record. |
+| To learn the state of the project the human must scroll through a session. | A status page, rebuilt by rule from the board and from git, with a section for what changed since the last check-in. |
+| A checking role's finding never reaches the role that must act on it. | Every kind of note has one role that handles it. The status page lists that role as due while the note waits. |
+| A cheap model is asked whether new outside work matters, and says no. | Noticing and judging are separate roles. A cheap model lists what is new; the strongest mathematical model decides whether it bears on the problem. |
+| More agents are started than the machine can run. | The resource manager sets a limit from measured load. |
+| Status reports go stale and disagree. | One board. The briefer reports only what is on it. |
+| Errors survive because the author checked the work. | A separate verifier, on a different model where possible. |
+| The same failed idea is tried again. | The retired ideas, read before any new attempt, each with what would bring it back. |
+
+## Principles
+
+**State lives in files, not in sessions.** A role run is a fresh session
+that reads the board, does one unit of work, writes its result and ends.
+This is what makes the harness independent of the model: a new model reads
+the same files. It also removes the main cause of drift, which is a long
+context full of the details of the last sub-problem.
+
+**Proposing, deciding and checking are done by different roles.** The lead
+proposes and does the work. The direction review decides what is worked
+on. The verifier decides what is true. No role grades itself.
+
+**The human chooses who holds each role.** The election of models is made
+at install and kept in a file no role may write. The roles that check the
+lead should run on a different model from the lead, because two runs of
+one model tend to share their mistakes. When a better model appears, the
+human changes one line; nothing else in the harness refers to a model.
+
+**A script where a script will do.** Whether a bet is open, which role is
+due, who wrote which file and whether the disk is full are all worked out
+from files by rule. Roles are used where judgment is needed and nowhere
+else. Scripts are cheap, they run on time, and they cannot be talked round.
+
+**A judgment is recorded in a form a script can count.** The drift check
+gives its verdict through a command that writes one line in a fixed form.
+A verdict written any other way is not counted as a check, so a vague or
+missing verdict closes the bet instead of leaving it open.
+
+**A rule that matters is a file and a check, not a sentence in a
+prompt.** An instruction given in conversation fades over a long run. A
+file a role may not write, a field a script reads, and a check that fails
+do not.
+
+**Every check has a case that must fail.** A check that cannot fail does
+harm, because it is believed. The tests plant a fault for each check and
+require the check to find it.
+
+## The life of a bet
+
+1. Someone proposes it: the lead (a `proposal-` note), the literature
+   scout, the adjacent-problems researcher, or the direction review.
+2. The direction review writes the card: the claim, the closing argument,
+   a budget in sessions and the giving-up rule. Its status is `proposed`.
+   For a main bet the obstruction finder then looks for the reason the
+   method would not work.
+3. The human signs a main bet with `bets.py sign`. A small bet needs no
+   sign-off, and may ask for at most five sessions.
+4. The direction review sets the status to `active`. From then on
+   `bets.py check` answers OPEN, and the lead is due.
+5. The lead works it in short sessions, one log entry each. After at most
+   two sessions the bet closes until the drift check has looked at them
+   and recorded ON TRACK, DRIFT or STOP. The verdict covers the sessions
+   that were logged when the drift check began to read, and no later
+   ones.
+6. Results go to the verifier as `verify-` notes. Its answer comes back to
+   the lead as a `verdict-` note, and a result it accepts is entered in
+   the ledger.
+7. The bet closes for the lead, and the direction review is due, when the
+   budget is spent, the end date passes, a drift check says STOP, or two
+   of the last five say DRIFT. The review records its decision with
+   `bets.py review`: continue, with the reason; change the card, which a
+   main bet's human must then sign again; or retire the bet, with what
+   would bring it back.
+
+## What the lane check does
+
+`roles/permissions.json` says, for each role, which files it may change,
+which it may only add, and which may only grow. `check_writes.py` reports
+what falls outside.
+
+- `--role NAME` reads every file of the installed harness from disk and
+  compares it, byte for byte, with the last commit; it does the same for
+  what is staged, and a file staged for removal counts as removed even if
+  it is still on disk. It does not ask git which files changed, so ignore
+  rules, index flags, attributes and filters hide nothing. A repository of
+  its own inside the harness, a link, and anything else that is not an
+  ordinary file, is reported whatever the role.
+- `--role NAME --begin`, run at the start of a session, records how every
+  path that already differs from the last commit stands. The check at the
+  end reports those paths as not that session's unless they have changed
+  again. This is what lets the prompts say "undo what you wrote outside
+  your lane" without telling a role to undo someone else's work. The
+  check also reports a path that differed when the session began and
+  matches the last commit now, with no commit having taken the change in:
+  uncommitted work that was put back or removed. The record is a
+  machine-local file, one per role.
+- `--since REV` looks at each commit from REV to now, and holds it against
+  the role named in the last `Role:` line of its message. A merge is held
+  to what it changed itself: the paths where its result differs from every
+  parent. A commit that touches the harness and names no role is listed;
+  the status page shows those to the human, who is the only one supposed
+  to make them.
+- The table is read from a commit, never from the files on disk, so a
+  role that widens its own row during a run gains nothing by it: from the
+  last commit for `--role`, and from REV for `--since` (or, if REV is
+  older than the harness, from the first commit that holds a table). When
+  a later commit that names no role changes the table, it is taken to be
+  the human's and the commits that descend from it are held against the
+  new table. Each commit is held against the table in force on its own
+  line of history, so a wider table on one branch does nothing for a
+  commit made on another branch before the two were merged. The prompts,
+  the tools and the settings the human chose are outside every role's row.
+- "May only grow" (`grow:`) means that every line that was there is still
+  there, in order and unchanged. "May only be added to at its end"
+  (`append:`) means that everything that was there is still there, byte
+  for byte, before whole new lines. Both are tested on the bytes of the
+  file. A bet's record of checks is of the second kind, because the gates
+  read the order of its lines.
+- A role's row can name, under `line_starts`, how the lines begin that
+  only it may write in the files a pattern matches. In a bet's record of
+  checks the drift check writes the lines that begin `Drift check` and the
+  direction review those that begin `Review`. Another role that adds such
+  a line is outside its lane.
+- If it cannot do its work (no git, no repository, a directory it cannot
+  read) it prints `NOT CHECKED` and fails.
+
+It reports and does not prevent. See the limits below.
+
+## Budget
+
+A bet's budget is a number of lead sessions, because sessions can be
+counted from the log and tokens cannot yet be measured. The direction file
+holds a split between the main bet, small bets, verification, and scouts
+and upkeep. Almost all spend is the lead, so the savings are in running
+one lead and not many, and in closing bets on time. The periodic roles are
+small.
+
+A share is kept for long shots on purpose. A harness that only funds the
+most promising direction never finds out that its judgment of "promising"
+was wrong.
+
+## Testing the harness itself
+
+The real outcome, a solved problem, is rare and slow, so it cannot be used
+to tune anything. Two things can be measured sooner.
+
+- **A known-answer control.** Give the harness a problem whose answer is
+  known, withhold the known proof, and compare cost and result with and
+  without the harness. A result the project has already proved works well:
+  ask for it again from its starting assumptions.
+- **Process measures,** listed in `board/metrics/README.md`. They show
+  whether the harness is doing its own job (bets closed on time, results
+  verified, work landed). They do not show whether the mathematics is
+  getting closer.
+
+The harness evaluator proposes at most one structural change a week, and
+the human approves it. Tuning the wording of prompts against a week's
+results would fit the harness to noise.
+
+## The human
+
+The human is scarce and is not always a mathematician. The harness asks
+three things of them: sign each main bet, approve each change to the
+harness, and answer requests. Everything else is arranged so that they can
+leave the project alone for days and lose nothing.
+
+- **Being reached.** How they are reached is chosen at install. Requests
+  are files, so none is lost if a message does not get through, and the
+  reminder repeats daily while anything waits.
+- **Looking in.** The status page answers "what needs me, and what has
+  changed since I last looked" without a session. It is produced by a
+  script because a summary written by a model tends to report effort as
+  progress.
+- **What a message may say.** A notification crosses a service outside the
+  project, so by default it names nothing from the project.
+- **Commands that are theirs alone.** Signing a bet, closing a request,
+  changing the election of models or the way they are reached, checking
+  in, and installing. Each role is told to run one of these only on the
+  human's word in that session.
+
+## Keeping a private project private
+
+A project that installs the harness may be private while the harness is
+public. Information must flow one way only: lessons learned in a project
+come back here as general rules, with every detail of the project removed.
+Proposed changes are written in the project first and reviewed by the human
+before anything is sent here.
+
+## What comes next
+
+1. **A runner.** A small scheduler that reads `status.py queue`, starts
+   each due role through an adapter for whichever agent command-line tool
+   is in use, refuses to start the lead unless `bets.py check` says OPEN,
+   runs `check_writes.py` from outside the role's session, and records
+   each run. This is the step that turns the reports below into
+   prevention.
+2. **A budget meter** that reads token use from the adapters.
+3. **A weekly evaluation** driven by the recorded metrics.
+
+## Known limits
+
+What is checked, and how far to trust it.
+
+**Nothing here prevents; it reports.**
+
+- A lead that does not run `bets.py check`, or runs it and works anyway,
+  is not stopped. The drift check, the status page and the lane check are
+  how it would be found.
+- A role checks for itself that it is the model that was chosen. Nothing
+  outside the role does.
+- The checks run from files inside the project, which a role with a shell
+  can change. The lane check reports such a change, but a changed checker
+  cannot be trusted to report itself. `install.py --verify`, run from a
+  checkout of this repository, compares the installed prompts and tools
+  with that checkout.
+
+**The lane check**
+
+- It does not look in a stash or on another branch.
+- It trusts the role named in a commit message. A role that names another
+  role in its commit is held against that role's row, and a role that
+  names none passes as the human. The second kind is listed for the human
+  on the status page; that listing is the only check on it, and it is also
+  how a change to the table itself would be noticed.
+- Files outside the harness are checked only against one yes-or-no
+  setting per role: may this role change project files at all. They are
+  found through `git status`, which does not show ignored files.
+- When the harness sits at the top of a project, and not in a directory of
+  its own, only `board/`, `roles/`, `tools/` and `SOURCE.json` count as
+  the harness.
+- It compares bytes. A checkout that converts line endings or passes
+  files through a filter shows every such file as changed.
+- A board directory replaced by a link to somewhere else is reported as a
+  change, but what lies behind the link is not looked at.
+- Empty directories are not reported.
+- Two sessions at work in one working tree at the same time cannot be
+  told apart by the check at the end of a run. Each sees the other's new
+  changes listed. The prompts tell a role to leave alone what it did not
+  change.
+- The record made with `--begin` is the role's own word. A role that
+  makes it late hides its earlier changes from the check at the end of
+  its run. The check of the commits does not use the record.
+- The lane check compares with the last commit, so it protects a line
+  only once that line is committed. A verdict that was written and not
+  yet committed can be taken out again, and the file then matches the
+  last commit. A session that made its record while the verdict was
+  there reports this as `gone since this session began`; a session with
+  no record reports nothing. The checking roles are told to commit a
+  verdict straight after recording it.
+- A merge that names a role is compared with its first parent when a file
+  may only grow or only be added to. A merge that joins two lines of
+  history which both added to the same record of checks is reported for
+  the lines that came from the other parent.
+
+**The gates on a bet**
+
+- Sessions are counted as entries in the log. A session that writes no
+  entry is not counted against the budget. The drift check is asked to
+  notice; no script does.
+- The drift check and the direction review may both add lines to a bet's
+  record of checks. The lane check reports a line of one kind added in a
+  commit that names the other role. A role that names the other role in
+  its commit is not found out that way.
+- A verdict is tied to a mark that the checking role takes before it
+  reads. The mark is the role's own word too: a role that takes it after
+  reading, or takes a new one without reading again, records a verdict
+  that covers more than it read.
+- The end date on a card is counted in UTC.
+- `bets.py sign` signs the card that is on disk. It prints the title, the
+  budget and the card's fingerprint, and says when the card differs from
+  the last commit, but it cannot know which version the human read.
+- A sign-off records a name. It does not prove who typed the command. The
+  status page shows every sign-off so that one the human did not give
+  would be seen.
+
+**The guard and jobs**
+
+- Nothing is watched unless the guard is scheduled. The status page says
+  when its last record is old.
+- The process check sees only the current user's processes, and only on
+  Linux. A reader owned by another user, such as a system scheduler, is
+  invisible to it, and the message says so.
+- `job.py` watches the command it started. A program that the command
+  leaves running after it exits is not followed.
+- The repository check counts uncommitted files, stashes and commits on no
+  remote. It does not know whether a remote is one you can still reach.
+
+**Notifications**
+
+- "Sent" means the service accepted the message. Only the human can
+  confirm that it arrived, which is why the install asks for a test.
+- The human cannot yet answer a request from the notification itself; they
+  answer through any session, or by editing the board.
+
+**The status page**
+
+- It is as fresh as its last run, and says when it was built.
+- Without a check-in it compares with the last commit before the period,
+  so changes that were never committed before then are not told apart.
+
+**Everything else**
+
+- Tested on Linux with one version of Python and of git. See the README.
+- The role prompts have not yet been tried over a long run.
+- Token spend is not measured.

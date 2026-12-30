@@ -1,0 +1,117 @@
+{
+  "adjacent-problems": {
+    "every_days": 3,
+    "project_files": true,
+    "write": [
+      "add:board/inbox/*"
+    ]
+  },
+  "briefer": {
+    "every_days": 1,
+    "project_files": false,
+    "write": [
+      "board/BRIEF.md",
+      "add:board/inbox/*"
+    ]
+  },
+  "direction-review": {
+    "every_days": 7,
+    "handles": [
+      "proposal-",
+      "obstruction-",
+      "transfer-",
+      "scout-",
+      "resources-",
+      "harness-"
+    ],
+    "line_starts": {
+      "board/bets/*/checks.md": [
+        "Review "
+      ]
+    },
+    "project_files": false,
+    "write": [
+      "board/DIRECTION.md",
+      "board/OBLIGATIONS.md",
+      "board/bets/*/card.md",
+      "add:board/bets/*/log.md",
+      "append:board/bets/*/checks.md",
+      "board/bets/*/corrections.md",
+      "grow:board/retired/*",
+      "add:board/inbox/*"
+    ]
+  },
+  "drift-check": {
+    "line_starts": {
+      "board/bets/*/checks.md": [
+        "Drift check "
+      ]
+    },
+    "project_files": false,
+    "write": [
+      "append:board/bets/*/checks.md",
+      "grow:board/bets/*/corrections.md",
+      "add:board/inbox/*"
+    ]
+  },
+  "harness-evaluator": {
+    "every_days": 7,
+    "project_files": false,
+    "write": [
+      "add:board/inbox/*"
+    ]
+  },
+  "lead": {
+    "handles": [
+      "verdict-"
+    ],
+    "project_files": true,
+    "write": [
+      "grow:board/bets/*/log.md",
+      "add:board/inbox/*"
+    ]
+  },
+  "literature-scout": {
+    "every_days": 7,
+    "handles": [
+      "watch-"
+    ],
+    "project_files": false,
+    "write": [
+      "add:board/inbox/*"
+    ]
+  },
+  "literature-watch": {
+    "every_days": 1,
+    "project_files": false,
+    "write": [
+      "add:board/inbox/*",
+      "grow:board/metrics/watch.jsonl"
+    ]
+  },
+  "obstruction-finder": {
+    "project_files": true,
+    "write": [
+      "add:board/inbox/*"
+    ]
+  },
+  "resource-manager": {
+    "every_days": 1,
+    "project_files": false,
+    "write": [
+      "add:board/inbox/*",
+      "grow:board/metrics/resources.jsonl"
+    ]
+  },
+  "verifier": {
+    "handles": [
+      "verify-"
+    ],
+    "project_files": false,
+    "write": [
+      "grow:board/LEDGER.md",
+      "board/checks/**",
+      "add:board/inbox/*"
+    ]
+  }
+}
