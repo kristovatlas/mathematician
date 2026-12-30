@@ -57,7 +57,7 @@ stateDiagram-v2
 | 5 | Switch off | You | Set `"enabled": false`. The passes go on watching. |
 | 6 | Stop | A script, or you | The runner stops itself when a session changed the harness's own files or its changes could not be checked, when a run was not recorded to its end, when a session is still running whose runner is gone, or when the installed prompts and tools differ from the checkout it is run from. You stop it with `run.py stop`. Either way the status page says so and a message reaches you. |
 | 7 | Resume | You | `run.py resume`, once you have looked at why it stopped. |
-| 8 | Finish | You | Also possible from Watching, with the roles started by hand. The obligations file says the problem is solved when every item in it is discharged by a verified row of the ledger. No script declares that. The direction review keeps that file, the verifier keeps the ledger, and ending the project is your decision. |
+| 8 | Finish | You | Also possible while the runner is off, with the roles started by hand. The obligations file says the problem is solved when every item in it is discharged by a verified row of the ledger. No script declares that. The direction review keeps that file, the verifier keeps the ledger, and ending the project is your decision. |
 
 **Your part while it runs.** A message reaches you when something new
 waits for you, and one reminder a day while anything still does. What can
