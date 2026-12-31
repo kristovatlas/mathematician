@@ -594,11 +594,19 @@ class SetTest(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), before)
         data["roles"]["lead"]["note"] = "a note"
 
+        through = []
+
         def no_room(source, target):
+            through.append(Path(source))
             raise OSError(28, "No space left on device")
 
         with mock.patch.object(models.os, "replace", no_room), self.assertRaises(SystemExit) as raised:
             models.save(self.dest, data)
+        # the file it is written through is one of the tools' own for the lane check, and its like is not
+        inner = through[0].relative_to(self.dest).as_posix()
+        self.assertTrue(check_writes.machine_local(inner), inner)
+        self.assertFalse(check_writes.machine_local("board/models.json.4242.tmp"))
+        self.assertFalse(check_writes.machine_local("board/metrics/models.json"))
         self.assertIn("the election was not saved", str(raised.exception))
         self.assertEqual(self.file.read_bytes(), before)
         self.assertEqual(sorted(path.name for path in (self.dest / "board").rglob("*.tmp")), [])
