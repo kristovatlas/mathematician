@@ -15,8 +15,8 @@ one mechanism here that answers it.
 | A bet runs on with no end. | The budget is a number of sessions on the card. When the log holds that many, the bet closes until the direction review decides. |
 | Work piles up unreviewed in scratch directories. | Nothing counts until the verifier enters it in the ledger. The guard counts uncommitted files, stashes, and commits that are on no remote. |
 | A long computation finishes and its output is gone. | `job.py` sends output to a file and records the job. The guard reports jobs that failed, were lost or went quiet, and processes whose output nobody can read. |
-| The work exists on one machine, where any session can remove it by mistake. | Every pass of the runner pushes the branch to a remote the human names, forward only. A push that fails is reported with the number of commits that wait. |
-| The latest state is spread over branches and reviews that stay open, and no one file says where things stand. | One working branch. After every session that commits, the runner commits the status page to it and pushes, so the page on that branch is the latest. Whether a result counts is its status in the ledger, not whether a branch was merged. |
+| The work exists on one machine, where any session can remove it by mistake. | Every pass of the runner pushes the branch to a remote the human names, forward only. A push that fails is reported, and the status page gives the number of commits that wait when that is known. |
+| The latest state is spread over branches and reviews that stay open, and no one file says where things stand. | One working branch. After every session of the runner that commits, the runner commits the status page to it and pushes, so the page on that branch is the latest. Whether a result counts is its status in the ledger, not whether a branch was merged. |
 | The disk fills, or memory runs out, and nobody tells the human. | The guard is a script on a timer that messages the human, with a louder message when a disk is nearly full. Every role is told to raise trouble in the first line. |
 | A decision waits for the human, who does not know it. | Every request to the human is a file in the inbox, and a bet that needs signing counts too. A script sends a message when something new is waiting and one reminder a day while anything is. |
 | A request to the human is quietly closed by the role that raised it. | No role may change or remove an open request. Only the human closes one, and the status page lists any that disappeared without a record. |
@@ -263,17 +263,24 @@ whatever that rule misses.
 remote, every pass pushes the branch. A push reads the repository and
 writes nothing in it that a session works with, so it is made in every
 pass, also while a session runs and while the runner is stopped: the
-backup should not depend on anything else going well. The one thing the
+backup should not depend on anything else going well. For the same
+reason a setting that cannot be used is a backup that fails, and is
+reported as one: read as "off", a slip in the name of the remote would
+leave the work on one machine with nothing said. The one thing the
 runner commits is the status page, alone, and only while it holds the
 project's lock after a session that made commits, when no session of its
-own is at work; the index is left as it was for every other path. It never
-forces, fetches, pulls or merges. Bringing two histories together is a
-decision, and a script that made it could lose the very work the push is
-there to keep. What git prints when a push fails can hold the address of
-the remote, and an address can hold a password, so none of it is kept:
-the runner reads the one line about the branch and records one of a few
-fixed sentences. The copy on the remote is safe from this machine only if
-the code host refuses a deletion and a forced push of that branch; the
+own is at work; the index is left as it was for every other path. It
+commits the page only where a person would expect a commit: the page is
+in git already, the working tree is on the branch that is pushed, and no
+rebase or merge is under way. It never forces, fetches, pulls or merges.
+Bringing two histories together is a decision, and a script that made it
+could lose the very work the push is there to keep. What git prints when
+a push fails can hold the address of the remote, and an address can hold
+a password, so none of it is read past the lines about the branch, and
+none is kept: the runner records one of a few fixed sentences. Git is
+given a time limit and is waited for alone; what a hook leaves running
+is not. The copy on the remote is safe from this machine only if the
+code host refuses a deletion and a forced push of that branch; the
 harness cannot set that, and says so.
 
 **It does not judge.** Whether a session's work was any good is still the
@@ -432,8 +439,20 @@ What is checked, and how far to trust it.
 - Between two daily pushes the runner goes by its own record of what it
   pushed. A branch removed or set back on the remote in that time is
   found by the next daily push, or by `backup.py show`.
+- The record is kept by the name of the remote. If the address behind
+  that name is changed, the runner does not notice until the next commit
+  or the next daily push, which then goes to the new address.
+- A push that needs more than two minutes never completes from a pass,
+  and is reported each time. `backup.py now` gives it half an hour.
+- A commit of the status page that a hook holds up for five minutes is
+  ended, and the push goes without the page. A pass with a session
+  pushes twice, before and after, so it can wait for a remote twice.
+- A push lock that is held for longer than any push may take is reported
+  as a backup that fails; the runner does not end the process that holds
+  it.
 - It was tested against a repository on the same disk only. A login under
-  a timer, a slow network and a code host's own refusals are untried.
+  a timer, a slow network, signed pushes, a program that signs commits
+  and waits for a person, and a code host's own refusals are untried.
 
 **The guard and jobs**
 

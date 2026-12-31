@@ -80,8 +80,13 @@ def parse_state(text):
     if state["halted"] is not None:
         state["halted"]["why"] = str(state["halted"].get("why", "?"))
     pushed = found.get("push")             # what became of the last pushes; backup.py keeps it
-    if pushed is not None and not isinstance(pushed, dict):
-        raise ValueError('"push" is not in the form the runner writes')
+    if pushed is not None:
+        if not isinstance(pushed, dict):
+            raise ValueError('"push" is not in the form the runner writes')
+        for key, value in pushed.items():
+            a_time = key in ("ok_ts", "failed_ts", "busy_ts")
+            if value is not None and not (number(value) and 0 <= value < 1e11 if a_time else isinstance(value, str)):
+                raise ValueError('"push" is not in the form the runner writes')
     state["push"] = dict(pushed) if pushed is not None else None
     listed = found.get("not_ready", [])
     if not isinstance(listed, list):
@@ -237,4 +242,7 @@ def held(state, now):
 
 
 def stamp(ts):
-    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+    try:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+    except (OverflowError, OSError, ValueError, TypeError):    # a number in a record that is no time
+        return "a time that cannot be shown"

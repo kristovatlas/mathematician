@@ -358,9 +358,16 @@ pushes the branch the working tree is on:
 
     "push": {"remote": "origin", "branch": "dev"}
 
-`branch` is optional. With it, only that branch is ever pushed, and a
-working tree found on another branch is reported instead. Left empty,
-nothing is pushed, and `run.py check` says so.
+`remote` is the name of a remote, as `git remote` lists them, and never
+an address: what you type there is repeated in no message and no record,
+in case it was an address with a password in it. With `remote` left
+empty nothing is pushed, and `run.py check` says so. `branch` is
+optional. With it, only that branch is ever pushed, and a working tree
+found on another branch is reported instead; without it, the branch the
+working tree is on is pushed. A setting that cannot be used, such as a
+name that is no remote of the repository, is not read as "off": it is
+reported as a backup that fails, on every pass and also while the runner
+is switched off.
 
 - **When.** Every pass pushes if there is a commit the remote does not
   have, whether the runner is on, off or stopped, and also while a
@@ -369,11 +376,24 @@ nothing is pushed, and `run.py check` says so.
 - **One place that is the latest.** After a session that made commits,
   the runner commits `board/STATUS.md`, and nothing else, before it
   pushes. The page on that branch of the remote is then the page as of
-  that session, and its first line says when. Between sessions the page
-  on the remote does not move; the one in the working tree does.
-- **Forward only.** It never forces, and it never fetches, pulls or
-  merges. If the branch on the remote has commits this one does not have,
-  git refuses the push, you are told, and you bring the two together.
+  that session, and it says at its top when it was written. Between
+  sessions of the runner the page on the remote does not move; the one
+  in the working tree does. The page is committed only if your
+  repository already keeps it (commit it once yourself; a project that
+  keeps the page out of git is left alone), only on the branch that is
+  pushed, and never while a rebase, a merge or the like is under way.
+  Your hooks for a commit run for this one as well. If one refuses it,
+  the push goes without the page, and `run.py check` and the status page
+  say so.
+- **Forward only, one branch, no tags.** It never forces, and it never
+  fetches, pulls or merges. If the branch on the remote has commits this
+  one does not have, git refuses the push, you are told, and you bring
+  the two together. Tags are not pushed, whatever git is set to do with
+  them. If the remote has more than one address to push to, the push
+  counts only when every one of them took the branch.
+- **Two minutes a push.** A push made by a pass is ended after two minutes and
+  reported. The first push of a large repository is better made by hand:
+  `python3 ./tools/backup.py now` gives it half an hour.
 - **Once a day whatever happens.** A pass with nothing new does not ask
   the remote. Once a day the push is made all the same, so that a branch
   that was removed or set back on the remote is put right, and one that
@@ -382,19 +402,20 @@ nothing is pushed, and `run.py check` says so.
   made before this one.
 - **A push that fails** is tried again on the next pass, is reported to
   you once and then with the reminders, stands under Needs you on the
-  status page with the number of commits that wait, and counts against no
-  role. What git printed is kept nowhere and sent nowhere, because it can
-  hold the address of the remote and an address can hold a password. You
-  see one of a few fixed sentences. `python3 ./tools/backup.py now` tries
-  at once and asks the remote where its branch is. Run it once the way
+  status page, with the number of commits that wait when that is known,
+  and counts against no role. What git printed is kept nowhere and sent
+  nowhere, because it can hold the address of the remote and an address
+  can hold a password. You see one of a few fixed sentences.
+  `python3 ./tools/backup.py now` tries at once and asks the remote
+  where its branch is, also when the push fails. Run it once the way
   the timer will run the runner, as that user and with that `PATH`: a
   push that works in your terminal can fail there for want of the
   program that holds your login.
 
 Three things this does not do. It does not cover work that is not
-committed yet, so the roles are told to commit as they go. It does not
-cover the tools' own records under `board/metrics/`, which are kept out
-of git. And it does not protect the copy on the remote from this machine,
+committed yet, so the roles are told to commit as they go; nor commits
+on other branches, tags or stashes. It does not cover the tools' own
+records under `board/metrics/`, which are kept out of git. And it does not protect the copy on the remote from this machine,
 which holds a credential that can push: on the code host, set the branch
 to allow neither deletion nor a forced push. A branch other than your
 main one is a good choice, with a pull request from it to the main branch

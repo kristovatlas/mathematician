@@ -2,7 +2,7 @@
 """Push the work to a remote, so that it does not exist on one machine only.
 
     backup.py show [--harness DIR]     what is set, and what is not on the remote yet
-    backup.py now  [--harness DIR]     push now, as every pass of the runner does
+    backup.py now  [--harness DIR]     push now, whatever is on record about earlier pushes, and ask the remote
 
 Everything a project has done sits in one working tree, on a machine where
 many sessions work and any of them can remove files by mistake. A commit
@@ -12,47 +12,60 @@ in board/runner.json:
 
     "push": {"remote": "origin", "branch": "dev"}
 
-"remote" is the name of a remote of the repository. Left empty, nothing is
-pushed. "branch" is optional: when it is given, only that branch is ever
-pushed, and a working tree that is on another branch is reported instead.
+"remote" is the name of a remote of the repository, never an address. Left
+empty, nothing is pushed. "branch" is optional: when it is given, only that
+branch is ever pushed, and a working tree that is on another branch is
+reported instead. A setting that cannot be used is not read as "nothing is
+to be pushed": the runner reports it as a backup that fails.
 
 What a push does and does not do:
 
-- It pushes one branch, forward only. It never forces, and it never fetches,
-  pulls or merges. If the branch on the remote has commits this one does
-  not have, the push is refused by git, that is reported, and a person
-  brings the two together.
+- It pushes one branch, forward only, and no tags. It never forces, and it
+  never fetches, pulls or merges. If the branch on the remote has commits
+  this one does not have, the push is refused by git, that is reported,
+  and a person brings the two together.
 - It runs the hooks of the repository, so a check that a project makes
   before every push is made before this one too.
 - After a session that made commits, the runner first commits the status
   page, board/STATUS.md, and nothing else, so that the page on the remote
-  is the page as of that session.
-- A push that fails is tried again on the next pass. It is reported once,
-  and it counts against no role.
+  is the page as of that session. It does so only if the repository keeps
+  the page already, only on the branch that is pushed, and not while a
+  rebase, a merge or the like is under way. The repository's hooks for a
+  commit run for this one too; if one of them refuses it, the push goes
+  without the page, and "show" and the status page say so.
+- A push that fails is tried again on the next pass. It is reported once
+  and then with the daily reminder, and it counts against no role.
+- A push made by a pass has two minutes, and git is then ended. "now" gives
+  it half an hour, for the first push of a large repository.
 - Once a day the push is made even when nothing is new. If the branch on
   the remote was removed or set back in the meantime, that puts it right;
   if it was moved elsewhere, that is how the runner comes to report it.
 - What git says when a push fails is not kept and not sent anywhere: it
   can hold the address of the remote, and an address can hold a password.
-  The reason that is kept is one of a few fixed sentences.
+  The reason that is kept is one of a few fixed sentences. For the same
+  reason nothing that was typed under "remote" or "branch" is repeated
+  unless it could be the name of one.
 
 Pushing protects the work from this machine. It does not protect the copy
 on the remote from this machine, which holds a credential that can push:
 on the code host, the branch should allow neither deletion nor a forced
 push. That is the human's to set.
 
-Not covered: work that is not committed yet, the tools' own records under
-board/metrics/, and anything kept outside the repository.
+Not covered: work that is not committed yet, commits on other branches,
+tags and stashes, the tools' own records under board/metrics/, and
+anything kept outside the repository.
 
 Standard library only.
 """
 import argparse
+import errno
 import json
 import os
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -68,19 +81,31 @@ except ImportError:                 # no file locks here: two pushes at once are
     fcntl = None
 
 KEYS = ("remote", "branch")
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
-SECONDS = 120                       # how long one push may take
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*\Z")       # the name of a remote
+NO_BRANCH_HAS = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")   # what git allows in the name of no branch
+SECONDS = 120                       # how long a push made by a pass may take
+BY_HAND = 1800                      # and one that a person asked for with "backup.py now"
+COMMIT_SECONDS = 300                # the commit of the page runs the repository's hooks, which can be slow
+GRACE = 10                          # after git is asked to end, how long it has to take its lock files away
+STUCK = BY_HAND + 300               # a push lock held for longer than any push may take is reported
 AGAIN = 86400                       # after this long a push is made even when nothing is new
 PAGE = "board/STATUS.md"
+IN_PROGRESS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG")
 
 # why a push did not succeed: the only sentences that are kept or sent
 BEHIND = "the branch on the remote has commits that this one does not have, so git refused the push"
 REFUSED = "the remote refused the push"
 HOOK = "the push was refused before it left this machine, by a hook of the repository or by git"
-UNREACHED = "the remote could not be reached, or would not let this machine in"
-SLOW = "the push did not finish in the time it is given, and was ended"
+UNREACHED = ("git could not make the push: the remote could not be reached or would not let this machine in, or "
+             "git's own settings stood in the way")
+SLOW = ("the push did not finish in the time a pass gives it, and was ended. A first push of a large repository "
+        "is better made by hand: backup.py now")
 NO_BRANCH = "the working tree is on no branch"
+OTHER_BRANCH = "the working tree is on another branch than the one that is pushed"
+NO_REPOSITORY = "git could not be run, or could not read the repository"
 UNSURE = "git did not say what became of the push"
+SETTING = "the \"push\" setting in board/runner.json cannot be used as it stands; run.py check says why"
+LOCKED = "an earlier push from this machine has not ended, so no other is made (board/metrics/push.lock is held)"
 
 
 def wanted(push):
@@ -88,9 +113,25 @@ def wanted(push):
     return isinstance(push, dict) and isinstance(push.get("remote"), str) and push["remote"].strip() != ""
 
 
-def named(push, key):
+def typed(push, key):
+    """What stands under a key of the setting, as text. It may be anything."""
     value = push.get(key, "") if isinstance(push, dict) else ""
     return value.strip() if isinstance(value, str) else ""
+
+
+def fits(key, value):
+    """Could this be the name of a remote, or of a branch?"""
+    if key == "remote":
+        return bool(NAME.match(value))
+    return not (value.startswith(("-", "/")) or value.endswith(("/", ".lock")) or NO_BRANCH_HAS.search(value))
+
+
+def named(push, key):
+    """The remote or the branch that the setting names, or "" if it names
+    none that could be one. Only this is ever handed to git, kept in a
+    record or shown: an address put there by mistake can hold a password."""
+    value = typed(push, key)
+    return value if value and fits(key, value) else ""
 
 
 def repository(harness):
@@ -99,29 +140,61 @@ def repository(harness):
     return Path(top), prefix
 
 
-def git(top, *args, timeout=60, env=None):
-    return subprocess.run(["git", "-C", str(top), *args], capture_output=True, text=True, errors="replace",
-                          timeout=timeout, env=env)
+def environment():
+    """What git is run with: messages in one language, nobody to ask for a
+    password, and every path taken as it is written, not as a pattern."""
+    return dict(os.environ, LC_ALL="C", LANGUAGE="C", GIT_TERMINAL_PROMPT="0", GIT_LITERAL_PATHSPECS="1")
+
+
+def git(top, *args, timeout=60):
+    """A git command that only reads."""
+    return subprocess.run(["git", "-C", str(top), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          errors="replace", timeout=timeout, env=environment())
+
+
+def end(started):
+    """End git and what it started. It is asked first, so that it can take
+    away the lock files it holds; what is left of its group is ended after."""
+    for how, wait in ((signal.SIGTERM, GRACE), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(started.pid, how)
+        except (OSError, AttributeError):   # gone already, or a system without process groups
+            try:
+                started.send_signal(how)
+            except OSError:
+                pass
+        try:
+            started.wait(timeout=wait)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def git_bounded(top, *args, seconds):
+    """A git command that writes, or that talks to a remote, with a limit
+    on its time. It is given no terminal and no input. What it prints for
+    a person is thrown away unread, and what it prints for a program goes
+    to a file: waiting for git must not turn into waiting for something a
+    hook or a helper left running with a pipe in its hand. Raises
+    subprocess.TimeoutExpired at the limit, after git has been ended."""
+    with tempfile.TemporaryFile() as printed:
+        started = subprocess.Popen(["git", "-C", str(top), *args], stdin=subprocess.DEVNULL, stdout=printed,
+                                   stderr=subprocess.DEVNULL, env=environment(), start_new_session=True)
+        try:
+            started.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            end(started)
+            raise
+        except BaseException:
+            end(started)
+            raise
+        printed.seek(0)
+        return subprocess.CompletedProcess(started.args, started.returncode,
+                                           printed.read().decode("utf-8", "replace"), "")
 
 
 def git_remote(top, *args, timeout=None):
-    """Run a git command that talks to a remote. It asks nobody for a
-    password, and if it takes too long it is ended together with whatever
-    it started to carry the connection."""
-    env = dict(os.environ, LC_ALL="C", LANGUAGE="C", GIT_TERMINAL_PROMPT="0")
-    started = subprocess.Popen(["git", "-C", str(top), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, errors="replace", env=env,
-                               start_new_session=True)
-    try:
-        printed, said = started.communicate(timeout=SECONDS if timeout is None else timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(started.pid, signal.SIGKILL)
-        except (OSError, AttributeError):   # gone already, or a system without process groups
-            started.kill()
-        started.communicate()
-        raise
-    return subprocess.CompletedProcess(started.args, started.returncode, printed, said)
+    """A git command that talks to a remote."""
+    return git_bounded(top, *args, seconds=SECONDS if timeout is None else timeout)
 
 
 def problems(push, harness=None):
@@ -133,12 +206,16 @@ def problems(push, harness=None):
         value = push.get(key, "")
         if not isinstance(value, str):
             errors.append(f"push: {key} must be text")
-        elif value.strip() and not NAME.match(value.strip()):
-            errors.append(f"push: {key} is not a name git would take: '{value.strip()[:40]}'")
+    # nothing typed here is repeated in a message: an address put under "remote" by mistake can hold a password
+    if typed(push, "remote") and not named(push, "remote"):
+        errors.append("push: remote must be the name of a remote of the repository, as \"git remote\" lists "
+                      "them, and not an address")
+    if typed(push, "branch") and not named(push, "branch"):
+        errors.append("push: branch is not a name git would take for a branch")
     if errors:
         return errors, []
     if not wanted(push):
-        if named(push, "branch"):
+        if typed(push, "branch"):
             return ["push: a branch is named and no remote; name the remote, or leave both out"], []
         return [], ["nothing is pushed: board/runner.json names no remote under \"push\", so the work on this "
                     "machine is not backed up by the runner"]
@@ -155,8 +232,17 @@ def problems(push, harness=None):
 
 
 def current_branch(top):
-    found = git(top, "symbolic-ref", "--quiet", "--short", "HEAD")
-    return found.stdout.strip() if found.returncode == 0 else ""
+    """The branch the working tree is on, or "". The full name is asked
+    for: git's short name is "heads/main" when a tag is called main too."""
+    found = git(top, "symbolic-ref", "--quiet", "HEAD")
+    name = found.stdout.strip()
+    return name[len("refs/heads/"):] if found.returncode == 0 and name.startswith("refs/heads/") else ""
+
+
+def in_progress(top):
+    """Is git in the middle of a rebase, a merge or the like here?"""
+    asked = git(top, "rev-parse", *[part for name in IN_PROGRESS for part in ("--git-path", name)])
+    return asked.returncode != 0 or any((Path(top) / line).exists() for line in asked.stdout.splitlines() if line)
 
 
 def head(top):
@@ -169,20 +255,25 @@ def standing(harness, push, state=None):
     {"on", "remote", "branch", "head", "pushed", "waiting", "failed", "why"}.
     "waiting" is the number of commits made since the last push that
     succeeded, None when that is not known, and 0 when nothing waits."""
-    found = {"on": wanted(push), "remote": named(push, "remote"), "branch": named(push, "branch"), "head": "",
-             "pushed": None, "waiting": None, "failed": None, "why": None}
-    if not found["on"]:
-        return found
+    found = {"on": bool(named(push, "remote")), "remote": named(push, "remote"), "branch": named(push, "branch"),
+             "head": "", "pushed": None, "waiting": None, "failed": None, "why": None, "page": None,
+             "unread": push is None}
     kept = (runrecord.read_state(harness) if state is None else state).get("push") or {}
     same = kept.get("remote") == found["remote"]
-    if same and runrecord.number(kept.get("ok_ts")):
-        found["pushed"] = kept["ok_ts"]
-    if same and runrecord.number(kept.get("failed_ts")):
+    # a failure on record is shown also when the setting names nothing usable, or cannot be read at all
+    if (same or not isinstance(push, dict)) and runrecord.number(kept.get("failed_ts")):
         found["failed"], found["why"] = kept["failed_ts"], str(kept.get("why") or UNSURE)
+    if same and isinstance(kept.get("page_why"), str):
+        found["page"] = kept["page_why"]
+    if not found["on"]:
+        return found
     try:
         top, _ = repository(harness)
         found["head"] = head(top)
         found["branch"] = found["branch"] or current_branch(top)
+        same = same and kept.get("branch") == found["branch"]      # what was pushed was pushed of one branch
+        if same and runrecord.number(kept.get("ok_ts")):
+            found["pushed"] = kept["ok_ts"]
         last = kept.get("ok_head") if same and isinstance(kept.get("ok_head"), str) else ""
         if found["head"] and last == found["head"]:
             found["waiting"] = 0
@@ -212,62 +303,81 @@ def keep(harness, change, remote=None):
         return False
 
 
-def outcome_of(done):
+def cannot(harness, push, now=None):
+    """Put on record that the push asked for cannot be made as the setting
+    stands. The time kept is that of the first failure."""
+    now = time.time() if now is None else now
+    keep(harness, lambda entry: entry.update(
+        why=SETTING, failed_ts=entry["failed_ts"] if runrecord.number(entry.get("failed_ts")) else now),
+        named(push, "remote"))
+
+
+def outcome_of(done, branch):
     """("pushed", "same" or "failed"; why it failed) from what
-    `git push --porcelain` printed. "same" is a branch that was on the
-    remote already. Only the one line about the branch is read, and none
-    of it is kept."""
+    `git push --porcelain` printed and how it ended. "same" is a branch
+    that was on the remote already. Only the lines about this branch are
+    read (there is one for every address the remote has), every one of
+    them must say that the branch arrived, and git must have ended well.
+    None of what git printed is kept."""
+    ref = f"refs/heads/{branch}:refs/heads/{branch}"
+    flags = []
     for line in done.stdout.splitlines():
-        if "\t" not in line:
+        parts = line.split("\t")
+        if len(parts) < 3 or parts[1] != ref:
             continue
-        flag, _, rest = line.partition("\t")
-        summary = rest.rpartition("\t")[2].lower()
-        if flag.strip() == "=":
-            return "same", None
-        if flag.strip() in ("", "*"):         # moved forward, or made for the first time
-            return "pushed", None
-        if "non-fast-forward" in summary or "fetch first" in summary or "stale info" in summary:
+        flag, summary = parts[0].strip(), parts[-1].lower()
+        if flag in ("", "*", "="):            # moved forward, made for the first time, or there already
+            flags.append(flag)
+        elif "non-fast-forward" in summary or "fetch first" in summary or "stale info" in summary:
             return "failed", BEHIND
-        if "rejected" in summary:
+        elif "rejected" in summary:
             return "failed", REFUSED
+        else:
+            return "failed", UNSURE
+    if not flags:                           # git named the branch nowhere: nothing says that the work arrived
+        return "failed", UNSURE if done.returncode == 0 else UNREACHED if done.returncode == 128 else HOOK
+    if done.returncode != 0:                # the branch arrived, and something else that git was pushing did not
         return "failed", UNSURE
-    if done.returncode == 0:
-        return "failed", UNSURE             # git named no branch: nothing here says that the work arrived
-    return "failed", UNREACHED if done.returncode == 128 else HOOK
+    return ("same" if all(flag == "=" for flag in flags) else "pushed"), None
 
 
-def push_now(harness, push, now=None, force_try=False):
+def push_now(harness, push, now=None, force_try=False, seconds=None):
     """Push the branch if anything waits, or if the last push is a day old.
     Returns (what happened, why): "off", "nothing" (all of it is on the
     remote already), "busy" (another pass is pushing), "pushed" or
-    "failed". Never raises for anything git or the remote does."""
+    "failed". Whatever fails is put on record. Never raises for anything
+    git or the remote does."""
     if not wanted(push):
         return "off", None
     now = time.time() if now is None else now
-    remote = named(push, "remote")
+    remote, branch = named(push, "remote"), ""
+
+    def failed(why):
+        keep(harness, lambda entry: entry.update(
+            branch=branch or named(push, "branch"), why=why, busy_ts=entry.get("busy_ts") if why == LOCKED else None,
+            failed_ts=entry["failed_ts"] if runrecord.number(entry.get("failed_ts")) else now), remote)
+        return "failed", why
+
+    if problems(push)[0]:
+        return failed(SETTING)          # and git is never handed a name that it could take for an option
     try:
         top, _ = repository(harness)
         branch = current_branch(top)
         at = head(top)
     except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
-        return "failed", UNSURE
+        return failed(NO_REPOSITORY)
     kept = runrecord.read_state(harness).get("push") or {}
-
-    def failed(why):
-        keep(harness, lambda entry: entry.update(
-            branch=branch or named(push, "branch"), why=why,
-            failed_ts=entry["failed_ts"] if runrecord.number(entry.get("failed_ts")) else now), remote)
-        return "failed", why
-
+    if kept.get("remote") != remote:
+        kept = {}
     if not branch:
         return failed(NO_BRANCH)
     if named(push, "branch") and branch != named(push, "branch"):
-        return failed(f"the working tree is on the branch '{branch}', and only '{named(push, 'branch')}' is pushed")
+        return failed(OTHER_BRANCH)     # the names are not repeated: a session can give a branch any name
     if not at:
         return "nothing", None          # no commit yet
     lately = runrecord.number(kept.get("ok_ts")) and 0 <= now - kept["ok_ts"] < AGAIN
-    if (not force_try and lately and kept.get("remote") == remote and kept.get("branch") == branch
-            and kept.get("ok_head") == at and not runrecord.number(kept.get("failed_ts"))):
+    if (not force_try and lately and kept.get("branch") == branch and kept.get("ok_head") == at
+            and not runrecord.number(kept.get("failed_ts"))):
         return "nothing", None
     lock = None
     try:
@@ -277,19 +387,29 @@ def push_now(harness, push, now=None, force_try=False):
             lock = open(path, "a")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return "busy", None
+            except OSError as exc:
+                if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                    lock.close()        # no locks are to be had here: two pushes at once are left to git
+                    lock = None
+                else:                   # another push is under way. One that never ends is reported
+                    since = kept.get("busy_ts") if runrecord.number(kept.get("busy_ts")) else None
+                    if since is not None and now - since > STUCK:
+                        return failed(LOCKED)
+                    if since is None:
+                        keep(harness, lambda entry: entry.update(busy_ts=now), remote)
+                    return "busy", None
         try:
-            done = git_remote(top, "push", "--porcelain", remote, f"refs/heads/{branch}:refs/heads/{branch}")
+            done = git_remote(top, "push", "--porcelain", "--no-follow-tags", "--", remote,
+                              f"refs/heads/{branch}:refs/heads/{branch}", timeout=seconds)
         except subprocess.TimeoutExpired:
             return failed(SLOW)
         except OSError:
-            return failed(UNSURE)
-        what, why = outcome_of(done)
+            return failed(NO_REPOSITORY)
+        what, why = outcome_of(done, branch)
         if what == "failed":
             return failed(why)
-        keep(harness, lambda entry: entry.update(branch=branch, ok_ts=now, ok_head=at, failed_ts=None, why=None),
-             remote)
+        keep(harness, lambda entry: entry.update(branch=branch, ok_ts=now, ok_head=at, failed_ts=None, why=None,
+                                                busy_ts=None), remote)
         return ("pushed" if what == "pushed" else "nothing"), None
     except OSError:
         return failed(UNSURE)
@@ -298,28 +418,51 @@ def push_now(harness, push, now=None, force_try=False):
             lock.close()
 
 
-def commit_page(harness):
+def commit_page(harness, push=None):
     """Commit the status page as it stands, and nothing else. The index is
-    left as it was for every other path. Returns True if a commit was
-    made, False if there was nothing to commit or the page is not kept in
-    git, and a sentence if it could not be done."""
+    left as it was for every other path, and for the page too if no commit
+    is made. Returns True if a commit was made, a sentence if one should
+    have been made and could not be, and False if there was nothing to
+    commit: the page is as committed, the project does not keep it in git,
+    or the working tree is not on the branch that is pushed."""
     try:
         top, prefix = repository(harness)
         path = prefix + PAGE
-        if not (top / path).is_file():
+        page = top / path
+        if page.is_symlink():
+            return "the status page is a link, not a file, and is not committed"
+        if not page.is_file():
             return False
-        state = git(top, "status", "--porcelain", "--", path).stdout
-        if not state.strip():
-            return False                # as committed already, or kept out of git by the project: its choice
-        if state.startswith("??"):
-            added = git(top, "add", "--", path)
-            if added.returncode != 0:
-                return "the status page could not be added to git"
-        made = git(top, "commit", "--quiet", "--only", "-m",
-                   "Status page after a session\n\nWritten by the runner. No role wrote it.", "--", path)
+        if git(top, "ls-files", "--error-unmatch", "--", path).returncode != 0:
+            return False                # not kept in git, or being taken out of it: the project's choice
+        branch = current_branch(top)
+        if not branch or (named(push, "branch") and branch != named(push, "branch")):
+            return False                # the push says so itself
+        if not git(top, "status", "--porcelain", "--", path).stdout.strip():
+            return False
+        if in_progress(top):
+            return "the status page is not committed while git is in the middle of a rebase, a merge or the like"
+        made = git_bounded(top, "commit", "--quiet", "--only", "-m",
+                           "Status page after a session\n\nWritten by the runner. No role wrote it.", "--", path,
+                           seconds=COMMIT_SECONDS)
         return True if made.returncode == 0 else "the status page could not be committed"
     except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
         return "the status page could not be committed"
+
+
+def page_lines(harness, push):
+    """A line for a person if the status page will not reach the remote
+    because the repository does not keep it."""
+    if not wanted(push):
+        return []
+    try:
+        top, prefix = repository(harness)
+        if git(top, "ls-files", "--error-unmatch", "--", prefix + PAGE).returncode == 0:
+            return []
+    except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
+        return []
+    return [f"the status page is not kept in git here, so it is not pushed with the work: commit {PAGE} once to "
+            "have the page on the remote"]
 
 
 def remote_head(harness, push, seconds=20):
@@ -331,7 +474,7 @@ def remote_head(harness, push, seconds=20):
         branch = named(push, "branch") or current_branch(top)
         if not branch:
             return None
-        asked = git_remote(top, "ls-remote", "--heads", named(push, "remote"), f"refs/heads/{branch}",
+        asked = git_remote(top, "ls-remote", "--heads", "--", named(push, "remote"), f"refs/heads/{branch}",
                            timeout=seconds)
         if asked.returncode != 0:
             return None
@@ -348,6 +491,10 @@ def remote_head(harness, push, seconds=20):
 def describe(found, now):
     """One line on where the backup stands, for a person."""
     if not found["on"]:
+        if found["failed"]:
+            return f"NOT BACKED UP since {runrecord.stamp(found['failed'])}: {found['why']}"
+        if found.get("unread"):
+            return "whether anything is pushed cannot be said: board/runner.json cannot be read"
         return ("nothing is pushed: board/runner.json names no remote under \"push\", so the work on this machine "
                 "is not backed up by the runner")
     where = f"{found['remote']}, branch {found['branch'] or '(none)'}"
@@ -355,10 +502,13 @@ def describe(found, now):
              "it is not known how many commits wait to be pushed" if found["waiting"] is None else
              f"{found['waiting']} commit{'s' if found['waiting'] != 1 else ''} made since then "
              f"{'are' if found['waiting'] != 1 else 'is'} not on the remote")
-    last = f"last pushed {runrecord.stamp(found['pushed'])}" if found["pushed"] else "never pushed from here yet"
+    last = (f"last pushed {runrecord.stamp(found['pushed'])}" if found["pushed"] else
+            "this branch was never pushed from here yet")
     line = f"pushes go to {where}: {last}; {waits}"
     if found["failed"]:
         line += f". NOT BACKED UP: pushes have failed since {runrecord.stamp(found['failed'])}: {found['why']}"
+    if found.get("page"):
+        line += f". After the last session {found['page']}"
     return line
 
 
@@ -367,10 +517,17 @@ def remote_lines(harness, push):
     remote, so it can take some seconds."""
     if not wanted(push):
         return []
+    known = standing(harness, push)
+    if not known["branch"]:
+        return ["the working tree is on no branch, so the remote was not asked where its branch is"]
     there = remote_head(harness, push)
     if there is None:
         return ["the remote did not answer when asked where its branch is"]
     if there[0] == "":
+        if known["pushed"]:
+            return [f"WARNING: the remote does not have the branch, though it was pushed there on "
+                    f"{runrecord.stamp(known['pushed'])}: it was removed on the remote. \"backup.py now\" "
+                    f"pushes it again"]
         return ["the remote has no such branch yet; the first push makes it"]
     if not there[1]:
         return ["WARNING: the branch on the remote is at a commit this branch does not contain. A push will be "
@@ -411,16 +568,17 @@ def main(argv=None):
     harness = Path(args.harness).resolve() if args.harness else Path(__file__).resolve().parent.parent
     push = load_push(harness)
     if args.action == "now":
-        what, why = push_now(harness, push, force_try=True)
+        what, why = push_now(harness, push, force_try=True, seconds=BY_HAND)
         print({"off": "nothing is pushed: no remote is named", "nothing": "the remote had all of it already",
                "busy": "another pass is pushing at this moment", "pushed": "pushed",
                "failed": f"NOT PUSHED: {why}"}[what])
-        if what == "failed":
-            return 1
+    # also after a push that failed: where the remote stands is what a person then wants to know
     print(describe(standing(harness, push), time.time()))
+    for line in page_lines(harness, push):
+        print(line)
     for line in remote_lines(harness, push):
         print(line)
-    return 0
+    return 1 if args.action == "now" and what == "failed" else 0
 
 
 if __name__ == "__main__":

@@ -90,9 +90,11 @@ the working tree is on, forward only, so that the work does not exist on
 this machine alone; after a session that made commits it first commits the
 status page, and nothing else, so that the page on the remote is the page
 as of that session. It never forces, fetches, pulls or merges. With
-"branch", only that branch is ever pushed. Left empty, nothing is pushed.
-A push that fails is tried again on the next pass, reported once, and
-counts against no role. Once a day the push is made even when nothing is
+"branch", only that branch is ever pushed. With "remote" left empty,
+nothing is pushed. A push that fails is tried again on the next pass,
+reported once and then with the daily reminder, and counts against no
+role. A setting that cannot be used is reported in the same way, also
+while the runner is off. Once a day the push is made even when nothing is
 new, so that a branch that was removed or set back on the remote is put
 right or reported. See backup.py.
 
@@ -1116,10 +1118,18 @@ def settle(harness, settings, election, record, now, has_fallback, by, out):
 def push_work(harness, settings, out, now=None):
     """Push the branch if the human named a remote and anything waits. A
     pass goes on whatever becomes of the push."""
-    push = settings.get("push") if isinstance(settings, dict) else None
+    if not isinstance(settings, dict):
+        return                          # the settings could not be read: what is on record about the push stands
+    push = settings["push"]
     try:
-        if not backup.wanted(push) or backup.problems(push, harness)[0]:
-            # nothing is pushed from here; a failure kept from when it was is nobody's trouble now
+        if backup.problems(push, harness)[0]:
+            # a push was asked for and cannot be made. That is a failure of the backup like any other, and the
+            # runner says so on every pass, also while it is switched off and nothing else looks at its settings
+            backup.cannot(harness, push, now)
+            out(f"run: NOT BACKED UP: {backup.SETTING}")
+            return
+        if not backup.wanted(push):
+            # no remote is named: a failure kept from when one was is nobody's trouble now
             if (runrecord.read_state(harness).get("push") or {}).get("failed_ts") is not None:
                 backup.keep(harness, lambda entry: entry.update(failed_ts=None, why=None))
             return
@@ -1142,8 +1152,11 @@ def page_for_the_remote(harness, settings, record, out, now=None):
     try:
         data = status.gather(harness, now=now)
         data["page_for_remote"] = True
-        (Path(harness) / "board" / "STATUS.md").write_text(status.to_markdown(status.build(data)), encoding="utf-8")
-        made = backup.commit_page(harness)
+        status.write_page(harness, status.to_markdown(status.build(data)))
+        made = backup.commit_page(harness, push)
+        # kept as well as said: nobody reads what a pass under a timer prints
+        backup.keep(harness, lambda entry: entry.update(page_why=made if isinstance(made, str) else None),
+                    backup.named(push, "remote"))
         if isinstance(made, str):
             out(f"run: {made}; the push goes without it")
     except (Exception, SystemExit) as exc:      # the session is on record by now: whatever goes wrong with the
@@ -1177,7 +1190,7 @@ def housekeeping(harness, settings, out, now=None):
         out(f"run: the sweep could not be run: {exc}")
     try:
         blocks = status.build(status.gather(harness, now=now))
-        (harness / "board" / "STATUS.md").write_text(status.to_markdown(blocks), encoding="utf-8")
+        status.write_page(harness, status.to_markdown(blocks))
         page = settings.get("status_html") if isinstance(settings, dict) else None
         # a full path only: a pass is started from wherever the timer is, and must not leave a page there
         if isinstance(page, str) and page.strip() and Path(page).expanduser().is_absolute():
@@ -1454,7 +1467,7 @@ def check(harness, out=print):
         f"were run")
     if backup.wanted(settings["push"]):
         out(backup.describe(backup.standing(harness, settings["push"], state), now))
-        for line in backup.remote_lines(harness, settings["push"]):
+        for line in backup.page_lines(harness, settings["push"]) + backup.remote_lines(harness, settings["push"]):
             out(line)
     if state["halted"]:
         out(f"it has stopped: {state['halted']['why']}. Start it again with: run.py resume")

@@ -97,7 +97,8 @@ board and your memory disagree, the board is right.
 - **Commit as you go, and leave the remote alone.** Commit each piece of
   work that stands on its own when it is done, not only at the end of the
   session. What is committed can be pushed to a remote and fetched again;
-  what is not exists on this machine alone. The runner does the pushing.
+  what is not exists on this machine alone. Where the human has named a
+  remote, the runner does the pushing.
   Do not push, fetch, pull or merge yourself, and do not change a commit
   once it is made, by amending or rebasing: it may already be on the
   remote, and a branch that was rewritten cannot be pushed forward.

@@ -63,7 +63,8 @@ stateDiagram-v2
 **Your part while it runs.** A message reaches you when something new
 waits for you, and one reminder a day while anything still does. What can
 wait: a request a role wrote, a main bet to sign, a machine alert, a
-stopped runner, a setting the runner cannot use, a role held back.
+stopped runner, a setting the runner cannot use, a role held back, a
+backup that fails.
 
 1. Read `board/STATUS.md`. It starts with what needs you.
 2. Act: `bets.py sign`, `notify.py close`, `run.py resume`.

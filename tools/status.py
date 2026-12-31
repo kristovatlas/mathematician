@@ -259,6 +259,29 @@ class Repo:
         return found
 
 
+def write_page(harness, page):
+    """Put the status page in its place, whole or not at all. The text is
+    written beside the tools' records and moved into place, so a reader, or
+    a commit of the page, never meets half a page; and if a link stands
+    where the page belongs, the link is replaced and what it points at is
+    left alone."""
+    target = Path(harness) / "board" / "STATUS.md"
+    beside = Path(harness) / "board" / "metrics" / f"status-page.{os.getpid()}.tmp"
+    beside.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        beside.write_text(page, encoding="utf-8")
+        os.replace(beside, target)
+    except OSError:
+        try:
+            beside.unlink()
+        except OSError:
+            pass
+        if target.is_symlink():
+            raise
+        target.write_text(page, encoding="utf-8")       # the two are on different file systems: write in place
+    return target
+
+
 def json_lines(path):
     """The last lines of a file of JSON lines, read from its end: the objects among them, oldest first."""
     try:
@@ -419,12 +442,12 @@ def gather(harness, now=None, days=None):
     runs = runrecord.records(harness)
     settings = read_json(board / "runner.json")
     runner_state = runrecord.read_state(harness)
-    pushes = settings.get("push") if isinstance(settings, dict) else None
+    # None when the settings cannot be read: what is on record about the push is then shown as it stands
+    pushes = settings.get("push", {}) if isinstance(settings, dict) else None
     data["runner"] = {"settings": settings if isinstance(settings, dict) else None,
                       "present": (board / "runner.json").exists(),
                       "state": runner_state, "runs": runs[-RUNS_SHOWN:],
-                      "backup": backup.standing(harness, pushes if not backup.problems(pushes)[0] else None,
-                                                runner_state),
+                      "backup": backup.standing(harness, pushes, runner_state),
                       "damaged": runrecord.damage(harness),
                       "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
@@ -664,10 +687,22 @@ def build(data):
               f"Repair the file, or move it away to begin again with nothing held back and nothing counted"
               for line in runner["damaged"]]
     saved = runner["backup"]
-    if saved["on"] and saved["failed"]:
-        waits = (f"{saved['waiting']} commit{'s are' if saved['waiting'] != 1 else ' is'} not on the remote"
-                 if saved["waiting"] else "Commits made since then are not on the remote")
-        needs.append(f"**The work is not being backed up.** Pushes to {one_line(saved['remote'])} have failed since "
+    # not on the copy that is committed to be pushed: whoever reads that one on the remote reads it because
+    # the push that carried it went through
+    if saved["failed"] and not (data.get("page_for_remote") and saved["on"]):
+        if saved["waiting"]:
+            waits = (f"{saved['waiting']} commit{'s' if saved['waiting'] != 1 else ''} made since the last push "
+                     f"that worked {'are' if saved['waiting'] != 1 else 'is'} not on the remote")
+        elif not saved["on"]:
+            waits = "Nothing is pushed while that is so"
+        elif saved["pushed"] is None:
+            waits = "This branch has not been pushed from here yet"
+        elif saved["waiting"] == 0:
+            waits = "No commit has been made since the last push that worked"
+        else:
+            waits = "It is not known how many commits wait"
+        where = f" to {one_line(saved['remote'])}" if saved["on"] else ""
+        needs.append(f"**The work is not being backed up.** Pushes{where} have failed since "
                      f"{stamp(saved['failed'])}: {one_line(saved['why'])}. {waits}. To try now and to ask the "
                      f"remote where it stands: `python3 ./tools/backup.py now`")
     for role, (why, until) in runrecord.held(runner["state"], now).items():
@@ -819,9 +854,11 @@ def runner_blocks(data):
     if data.get("page_for_remote") and saved["on"]:
         # this copy is committed to be pushed: what a reader of the remote can rely on, and no count that the
         # push carrying the page would at once make untrue
+        before = (f" Before that push, pushes had failed since {stamp(saved['failed'])}: "
+                  f"{one_line(saved['why'])}." if saved["failed"] else "")
         blocks.append(("p", f"**Backup:** the runner committed this page to be pushed to "
                             f"{one_line(saved['remote'])} with the work it describes. Read on the remote, it "
-                            f"arrived with that work."))
+                            f"arrived with that work.{before}"))
     else:
         text = backup.describe(saved, now)
         blocks.append(("p", "**Backup:** " + text[0].upper() + text[1:] + "."))
@@ -959,8 +996,11 @@ def main(argv=None):
     if args.out == "-":
         sys.stdout.write(page)
     else:
-        target = Path(args.out) if args.out else harness / "board" / "STATUS.md"
-        target.write_text(page, encoding="utf-8")
+        if args.out:
+            target = Path(args.out)
+            target.write_text(page, encoding="utf-8")
+        else:
+            target = write_page(harness, page)
         print(f"wrote {target}")
     if args.html:
         Path(args.html).write_text(to_html(blocks), encoding="utf-8")
