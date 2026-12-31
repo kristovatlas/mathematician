@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -480,8 +481,8 @@ class FamilyTest(unittest.TestCase):
         self.assertEqual(self.all_warnings(data), [])
 
 
-class SetTest(unittest.TestCase):
-    """models.py set, as a person runs it."""
+class SetBase(unittest.TestCase):
+    """An installed harness and its election, as a file."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -496,6 +497,10 @@ class SetTest(unittest.TestCase):
 
     def kept(self):
         return json.loads(self.file.read_text(encoding="utf-8"))
+
+
+class SetTest(SetBase):
+    """models.py set, as a person runs it."""
 
     def test_positive_control_set_records_a_family_for_the_model_and_takes_it_away(self):
         done = self.install("us.maker-one.big", "us.maker-two.sharp")
@@ -710,6 +715,154 @@ class ElectionInUseTest(RunBase):
         self.assertIn("| lead | gpt-6.3-astra | openai? | - | fresh | fallback | hand |", page)
         html = status.to_html(status.build(status.gather(self.harness)))
         self.assertIn("<td>openai?</td>", html)
+
+
+class ThirdReviewTest(SetBase):
+    """What a third review found in the election tool."""
+
+    def tool(self, name, *args):
+        return subprocess.run([sys.executable, str(self.dest / "tools" / name), *args],
+                              capture_output=True, text=True, timeout=60, cwd=self.dest)
+
+    def test_positive_control_set_leaves_the_election_with_the_permissions_it_had(self):
+        self.install("gpt-6.3-astra", "claude-fable-5-2")
+        self.addCleanup(os.umask, os.umask(0o022))
+        for mode, umask in ((0o600, 0o022), (0o640, 0o077), (0o644, 0o027)):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.file, mode)
+                os.umask(umask)
+                done = run_models(self.dest, "set", "--effort", f"lead=effort-{mode}")
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(self.kept()["roles"]["lead"]["effort"], f"effort-{mode}")     # it was saved,
+                self.assertEqual(os.stat(self.file).st_mode & 0o777, mode)                    # and is no more open
+        self.assertEqual(sorted(path.name for path in (self.dest / "board").rglob("*.tmp")), [])
+
+    def test_positive_control_half_of_a_character_pair_in_the_file_is_a_mistake_and_empties_no_page(self):
+        self.install("gpt-6.3-astra", "claude-fable-5-2")
+        good = self.kept()
+        half = "\udcfe"
+        cases = {
+            "the family of a model": (lambda d: d.update({"families": {"gpt-6.3-astra": "open" + half}}),
+                                      'in "families", "gpt-6.3-astra": the text holds a character'),
+            "the name of a model with a family": (lambda d: d.update({"families": {"gpt" + half: "openai"}}),
+                                                  'in "families": a name holds a character'),
+            "a model": (lambda d: d["roles"]["lead"].update({"model": "gpt" + half}),
+                        'in "roles", "lead", "model": the text holds a character'),
+            "the default model": (lambda d: d["default"].update({"model": half}),
+                                  'in "default", "model": the text holds a character'),
+            "an effort": (lambda d: d["roles"]["lead"].update({"effort": "high" + half}),
+                          'in "roles", "lead", "effort": the text holds a character'),
+            "a note": (lambda d: d["roles"]["lead"].update({"note": "a note" + half}),
+                       'in "roles", "lead", "note": the text holds a character'),
+            "the name of a profile": (lambda d: d["roles"]["lead"].update({"profiles": {"deep" + half: {}}}),
+                                      'in "roles", "lead", "profiles": a name holds a character'),
+            "a setting nobody knows": (lambda d: d.update({"more" + half: 1}),
+                                       "at the top of the file: a name holds a character"),
+            "the entry of a name that is no role": (lambda d: d["roles"].update({"nobody": {"model": half}}),
+                                                    'in "roles", "nobody", "model": the text holds a character'),
+            "a list somewhere in it": (lambda d: d["default"].update({"note": None, "more": ["a", half]}),
+                                       'in "default", "more", "item 2": the text holds a character'),
+        }
+        page = self.dest / "board" / "STATUS.md"
+        for name, (spoil, where) in cases.items():
+            with self.subTest(name=name):
+                data = json.loads(json.dumps(good))
+                spoil(data)
+                self.file.write_text(json.dumps(data), encoding="utf-8")       # written \udcfe, as JSON allows
+                self.assertIn("\\udcfe", self.file.read_text(encoding="utf-8"))
+                before = self.file.read_bytes()
+                lines = [line for line, broken in models.mistakes(models.load(self.dest)[0], ROLES) if broken]
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn(where + " that cannot be written as text", lines[0])
+                for line, _ in models.mistakes(models.load(self.dest)[0], ROLES):
+                    line.encode("utf-8")                    # no line carries what cannot be written
+                done = run_models(self.dest, "check")
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("NOT READY: " + where, done.stdout)
+                for command in (["show"], ["get", "lead"], ["set", "--effort", "lead=high"],
+                                ["set", "--family", "lead=openai"], ["set", "--default-model", "other"]):
+                    done = run_models(self.dest, *command)
+                    self.assertNotIn("Traceback", done.stderr, command)
+                    if command[0] != "show":
+                        self.assertEqual(done.returncode, 1, command)
+                        self.assertIn("has a mistake that has to be put right in the file first", done.stderr)
+                        self.assertIn(where, done.stderr)
+                self.assertEqual(self.file.read_bytes(), before)
+                page.write_text("the page before\n", encoding="utf-8")
+                done = self.tool("status.py")
+                self.assertNotIn("Traceback", done.stderr)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                written = page.read_text(encoding="utf-8")                      # a page, and all of one
+                self.assertIn("**Not ready:** ", written)
+                self.assertIn(where, written)
+                self.assertIn("## Needs you", written)
+        # the control: the same file without that character is ready, and its page has the table of roles
+        self.file.write_text(json.dumps(good), encoding="utf-8")
+        self.assertEqual(run_models(self.dest, "check").returncode, 0)
+        self.assertEqual(self.tool("status.py").returncode, 0)
+        self.assertIn("| lead | gpt-6.3-astra |", page.read_text(encoding="utf-8"))
+
+    def test_positive_control_a_product_name_with_more_of_the_name_right_after_its_number(self):
+        for name, maker in (("o3", "openai"), ("o3mini", "openai"), ("o3-mini", "openai"), ("o4mini", "openai"),
+                            ("o1preview", "openai"), ("O3Mini", "openai"), ("x/o3mini-high", "openai"),
+                            ("gpt4o", "openai"), ("gemini2pro", "google"), ("llama3b", "meta"),
+                            ("o30", "o"), ("o365", "o"), ("o3x4", "openai"), ("o", "o"), ("ox3", "ox"),
+                            ("claudette", "claudette"), ("geminipro", "geminipro"), ("3o3mini", "o")):
+            with self.subTest(name=name):
+                self.assertEqual(models.guess(name), maker)
+
+        def election(lead, checker, **more):
+            return {"default": {"model": checker}, "roles": {"lead": {"model": lead}, **more}}
+
+        for lead, checker in (("o3", "o3mini"), ("gpt-6.3-astra", "o4mini"), ("o1preview", "codex")):
+            with self.subTest(lead=lead, checker=checker):
+                errors, warnings = models.problems(election(lead, checker), ROLES)
+                self.assertEqual(errors, [])
+                (line,) = [line for line in warnings if "same family as the lead's ('openai')" in line]
+        # the case that was reported: the verifier turns to its fallback, which is the lead's maker's
+        data = election("o3", "claude-fable-5-2",
+                        verifier={"profiles": {"fallback": {"model": "o3mini"}}})
+        errors, warnings = models.problems(data, ROLES)
+        self.assertEqual(errors, [])
+        (line,) = warnings
+        self.assertIn("the lead is of the same family as verifier's profile 'fallback'", line)
+        data["roles"]["verifier"]["profiles"]["fallback"]["model"] = "o30"      # a name with another number in it
+        self.assertEqual(models.problems(data, ROLES), ([], []))
+
+    def test_positive_control_profiles_of_the_wrong_kind_under_a_name_that_is_no_role_raise_nothing(self):
+        self.install("gpt-6.3-astra", "claude-fable-5-2")
+        good = self.kept()
+        for count, odd in enumerate((None, 5, "text", ["a"], True, {"deep": None}, {"deep": 5}, {"deep": ["x"]},
+                                     {"deep": {"model": "another-model"}})):
+            with self.subTest(odd=odd):
+                data = json.loads(json.dumps(good))
+                data["roles"]["verifer"] = {"model": "one-more", "profiles": odd}   # a role's name, misspelt
+                self.assertIn("one-more", models.named_models(data))
+                self.assertEqual("another-model" in models.named_models(data), isinstance(odd, dict)
+                                 and isinstance(odd.get("deep"), dict))
+                self.file.write_text(json.dumps(data), encoding="utf-8")
+                before = self.file.read_bytes()
+                done = run_models(self.dest, "check")
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("NOT READY: roles: unknown field 'verifer'", done.stdout)
+                for command in (["show"], ["get", "lead"], ["get", "verifier"]):
+                    done = run_models(self.dest, *command)
+                    self.assertNotIn("Traceback", done.stderr, command)
+                    self.assertEqual(done.returncode, 0, command)
+                done = run_models(self.dest, "set", "--family", "nothing-by-that-name=maker")
+                self.assertNotIn("Traceback", done.stderr)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("'nothing-by-that-name' is neither a role nor a model that the election names",
+                              done.stderr)
+                self.assertIn("one-more", done.stderr)      # the models it does name are listed, that one too
+                self.assertEqual(self.file.read_bytes(), before)
+                # and the family of a model can be recorded with the file as it is
+                done = run_models(self.dest, "set", "--family", f"claude-fable-5-2=maker {count}")
+                self.assertNotIn("Traceback", done.stderr)
+                self.assertEqual(done.returncode, 1)        # saved; the misspelt name is still a mistake
+                self.assertIn("NOT READY: roles: unknown field 'verifer'", done.stdout)
+                self.assertEqual(self.kept()["families"], {"claude-fable-5-2": f"maker {count}"})
+                self.assertEqual(self.kept()["roles"]["verifer"], {"model": "one-more", "profiles": odd})
 
 
 if __name__ == "__main__":

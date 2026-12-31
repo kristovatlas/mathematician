@@ -102,9 +102,10 @@ profile, such as the fallback the runner turns to by itself.
 
 The family of a model is guessed from its name, and the table of roles
 shows a guess with a `?` after it. The guess knows a few well-known
-product names, a short list in `tools/models.py` that will age; for any
-other name it is the first run of letters in the name. Where a guess is
-wrong, record the family:
+product names, a short list in `tools/models.py` that will age, also
+where more of the name follows the product's number, as in `o3mini`; for
+any other name it is the first run of letters in the name. Where a guess
+is wrong, record the family:
 
     python3 harness/tools/models.py set --family MODEL=NAME
 

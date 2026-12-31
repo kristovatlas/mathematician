@@ -58,8 +58,10 @@ after it. The guess: the name is cut into words at everything that is not
 a letter or a digit; the first word that is, or begins with, one of a few
 well-known product names gives the family (the table KNOWN below: it is
 short, and it will age); if no word is, the family is the first run of
-letters in the name. A name without a letter has no family and is
-compared with nothing.
+letters in the name. A word begins with a product name when the name is
+all of its first letters, or all of its first letters and the number
+after them. A name without a letter has no family and is compared with
+nothing.
 
 Two models count as of one family when their families are the same, or
 when the guesses from their two names are the same and a family is
@@ -108,6 +110,8 @@ KNOWN = {
 PRODUCT = {word: maker for maker, words in KNOWN.items() for word in words}
 WORD = re.compile(r"[^\W_]+")               # letters and digits, of any script
 LETTERS = re.compile(r"[^\W\d_]+")          # letters, of any script
+NUMBERED = re.compile(r"[^\W\d_]+\d+")      # letters and the number after them
+UNWRITABLE = "holds a character that cannot be written as text"
 
 
 def harness_dir(given=None):
@@ -135,7 +139,8 @@ def load(harness, roles_from=None):
 def save(harness, data):
     """Write the election, whole or not at all: the text is made first,
     written beside the tools' other records and moved into place. If any
-    of that fails the file is as it was."""
+    of that fails the file is as it was. The file keeps the permissions
+    it had."""
     path = Path(harness) / "board" / "models.json"
     try:
         text = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -145,15 +150,9 @@ def save(harness, data):
     beside = path.parent / "metrics" / f"models.json.{os.getpid()}.tmp"
     try:
         beside.parent.mkdir(parents=True, exist_ok=True)
-        beside.write_bytes(text)
-        os.replace(beside, path)
+        textio.write_whole(path, text, beside)
     except OSError as exc:
         raise SystemExit(f"the election was not saved: {exc}. board/models.json is as it was")
-    finally:
-        try:
-            beside.unlink()             # there only if the move was not made
-        except OSError:
-            pass
 
 
 def filled(entry):
@@ -199,13 +198,16 @@ def writable(value):
 def guess(model):
     """The family a model's name suggests, or "": the first word of the
     name that is, or begins with, a product name in KNOWN; failing that,
-    the first run of letters in the name."""
+    the first run of letters in the name. A word begins with a product
+    name when the name is all of its first letters, or all of its first
+    letters and the number after them: "o3mini" begins with "o3", and
+    "o30" does not."""
     name = plain(model)
     for word in WORD.findall(name):
-        start = LETTERS.match(word)
-        for part in (word, start.group(0) if start else ""):
-            if part in PRODUCT:
-                return PRODUCT[part]
+        for start in (WORD, NUMBERED, LETTERS):
+            part = start.match(word)
+            if part and part.group(0) in PRODUCT:
+                return PRODUCT[part.group(0)]
     found = LETTERS.search(name)
     return found.group(0) if found else ""
 
@@ -252,7 +254,8 @@ def named_models(data):
     found = []
     entries = [data.get("default", {})]
     for _, own in sorted(data.get("roles", {}).items()):
-        profiles = own.get("profiles", {}) if isinstance(own, dict) else {}
+        profiles = own.get("profiles") if isinstance(own, dict) else None
+        profiles = profiles if isinstance(profiles, dict) else {}       # and so may its profiles
         entries += [own] + [profile for _, profile in sorted(profiles.items())]
     for entry in entries:               # an entry for a name that is no role may be anything
         model = entry.get("model") if isinstance(entry, dict) else None
@@ -261,12 +264,37 @@ def named_models(data):
     return found
 
 
+def unwritable(value, where=()):
+    """Where in what the file holds there is text that cannot be written
+    as UTF-8, as phrases. JSON can hold half of a character pair, which no
+    page, record or message can carry."""
+    place = ("in " + ", ".join(f'"{name}"' for name in where)) if where else "at the top of the file"
+    found = []
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            found.append(f"{place}: the text {UNWRITABLE}")
+    elif isinstance(value, dict):
+        if any(unwritable(key) for key in value if isinstance(key, str)):
+            found.append(f"{place}: a name {UNWRITABLE}")
+        for key in sorted(value, key=str):
+            found += unwritable(value[key], (*where, str(key)))
+    elif isinstance(value, list):
+        for at, item in enumerate(value):
+            found += unwritable(item, (*where, f"item {at + 1}"))
+    return found
+
+
 def mistakes(data, roles):
     """What is wrong with how the election is written: a list of
-    (line, unusable). "unusable" marks a value of the wrong kind, which
-    nothing can be read past; the others are names this tool does not
-    know and text that would not fit a table."""
-    found = []
+    (line, unusable). "unusable" marks what nothing can be read past: a
+    value of the wrong kind, and text that cannot be written. The others
+    are names this tool does not know and text that would not fit a
+    table. No line holds text that cannot be written: such a character is
+    given as its escape."""
+    found = [(f"{line}. It is half of a pair, written with \\ud in the file, and has to be put right there", True)
+             for line in unwritable(data)]
 
     def entry_ok(where, entry, more=()):
         if not isinstance(entry, dict):
@@ -321,7 +349,7 @@ def mistakes(data, roles):
                 found.append((f"families: '{seen[plain(model)]}' and '{model}' are one model's name; keep one "
                               f"of the two", False))
             seen.setdefault(plain(model), model)
-    return found
+    return [(textio.encoded(line).decode("utf-8"), broken) for line, broken in found]
 
 
 def unusable(data, roles):

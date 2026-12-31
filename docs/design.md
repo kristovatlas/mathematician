@@ -486,6 +486,21 @@ What is checked, and how far to trust it.
 - Without a check-in it compares with the last commit before the period,
   so changes that were never committed before then are not told apart.
 
+**The election of models**
+
+- A family is guessed from how a name is spelt, against a short table
+  of product names. A product name with its number and more of the name
+  run on after it, such as `o3mini`, is recognised; one with other
+  letters run on after it, such as `geminipro`, is not, and neither is a
+  name the table does not have. Record the family where the guess is
+  wrong.
+- Text in `board/models.json` that cannot be written as UTF-8, which
+  JSON can hold as half of a character pair, is reported by `check` as a
+  mistake, and no command changes the file until it is taken out by hand.
+- `models.py set` writes the file again whole, with the permissions it
+  had and its entries in the order they were in. The spacing a person
+  gave the file is not kept.
+
 **Everything else**
 
 - Tested on Linux with one version of Python and of git. See the README.
