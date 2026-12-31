@@ -690,10 +690,13 @@ def build(data):
     # not on the copy that is committed to be pushed: whoever reads that one on the remote reads it because
     # the push that carried it went through
     if saved["failed"] and not (data.get("page_for_remote") and saved["on"]):
+        # reasons that are about the setting or about where the working tree is, and not about one push
+        held = not saved["on"] or saved["why"] in (backup.SETTING, backup.OTHER_BRANCH, backup.NO_BRANCH)
         if saved["waiting"]:
             waits = (f"{saved['waiting']} commit{'s' if saved['waiting'] != 1 else ''} made since the last push "
-                     f"that worked {'are' if saved['waiting'] != 1 else 'is'} not on the remote")
-        elif not saved["on"]:
+                     f"that worked {'are' if saved['waiting'] != 1 else 'is'} not on the remote"
+                     + (", and nothing is pushed while that is so" if held else ""))
+        elif held:
             waits = "Nothing is pushed while that is so"
         elif saved["pushed"] is None:
             waits = "This branch has not been pushed from here yet"

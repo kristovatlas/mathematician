@@ -660,6 +660,7 @@ class ReviewTest(PushBase):
                 self.assertEqual(self.state()["push"]["failed_ts"], self.now)
                 self.assertTrue(self.needs_you(), self.page())
                 self.assertIn("NOT BACKED UP", self.page())
+                self.assertIn(f"{backup.SETTING}. Nothing is pushed while that is so.", " ".join(self.page().split()))
                 self.assertEqual(self.sent().count("1 backup that fails (1 new)"), 1)
                 code, said = self.once(self.now + 60)                   # said on every pass, told once
                 self.assertIn("run: NOT BACKED UP: " + backup.SETTING, said)
@@ -1265,6 +1266,52 @@ class ClaimsTest(PushBase):
         notes = (self.board / "metrics" / "notifications.jsonl").read_text(encoding="utf-8")
         self.assertNotIn("$(id)", said + self.sent() + notes + self.state()["push"]["why"])
         self.assertEqual((self.there("main"), self.there(odd)), ("", ""))
+        self.assertIn(f"{backup.OTHER_BRANCH}. Nothing is pushed while that is so.", " ".join(self.page().split()))
+        self.git("checkout", "-q", "main")
+        self.once(self.now + 60)
+        self.git("checkout", "-q", odd)                     # after a push that worked, and with a commit since
+        self.by_hand()
+        self.once(self.now + 120)
+        self.assertIn(f"{backup.OTHER_BRANCH}. 1 commit made since the last push that worked is not on the remote, "
+                      f"and nothing is pushed while that is so.", " ".join(self.page().split()))
+        # and a failure on one branch does not make the last good push one of that branch
+        self.assertEqual(self.state()["push"]["branch"], "main")
+        self.pushing()
+        found = backup.standing(self.harness, {"remote": "backup"})
+        self.assertEqual((found["branch"], found["pushed"], found["waiting"]), (odd, None, None))
+
+    def test_positive_control_the_page_is_committed_when_it_changed_and_git_is_in_the_middle_of_nothing(self):
+        push = {"remote": "backup"}
+        page = self.board / "STATUS.md"
+        page.write_text("the page, built once\n", encoding="utf-8")
+        self.assertIs(backup.commit_page(self.harness, push), True)
+        before = self.here()
+        self.assertIs(backup.commit_page(self.harness, push), False)   # as committed: nothing to do, and no failure
+        page.write_text("the page, built again\n", encoding="utf-8")
+        merging = self.repo / ".git" / "MERGE_HEAD"
+        merging.write_text(before + "\n")
+        made = backup.commit_page(self.harness, push)
+        self.assertEqual(made, "the status page is not committed while git is in the middle of a rebase, a merge "
+                               "or the like")
+        self.assertEqual(self.here(), before)
+        merging.unlink()
+        self.assertIs(backup.commit_page(self.harness, push), True)
+        self.assertEqual(self.git("log", "-1", "--format=%s").strip(), "Status page after a session")
+        self.assertEqual(self.git("rev-list", "--count", f"{before}..HEAD").strip(), "1")
+        self.assertEqual(self.git("show", "HEAD:harness/board/STATUS.md"), "the page, built again\n")
+
+    def test_positive_control_a_failure_that_lasts_is_told_again_with_the_daily_reminder_and_not_before(self):
+        self.pushing()
+        self.once(self.now)
+        self.elsewhere_pushes()
+        self.by_hand()
+        self.once(self.now + 600)
+        self.assertEqual(self.sent().count("1 backup that fails (1 new)"), 1, self.sent())
+        self.sink.write_text("")
+        self.once(self.now + 4200)                          # an hour later it fails still, and is not told again
+        self.assertEqual(self.sent(), "")
+        self.once(self.now + 600 + 86400 + 60)
+        self.assertEqual(self.sent().count("1 backup that fails (0 new)"), 1, self.sent())
 
     def test_the_times_the_documents_give_are_the_times_the_code_goes_by(self):
         self.assertEqual((backup.SECONDS, backup.AGAIN, backup.BY_HAND, backup.COMMIT_SECONDS),

@@ -353,8 +353,9 @@ def push_now(harness, push, now=None, force_try=False, seconds=None):
     remote, branch = named(push, "remote"), ""
 
     def failed(why):
+        # the branch on record stays the one that the last push that worked was of
         keep(harness, lambda entry: entry.update(
-            branch=branch or named(push, "branch"), why=why, busy_ts=entry.get("busy_ts") if why == LOCKED else None,
+            why=why, busy_ts=entry.get("busy_ts") if why == LOCKED else None,
             failed_ts=entry["failed_ts"] if runrecord.number(entry.get("failed_ts")) else now), remote)
         return "failed", why
 
