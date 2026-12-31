@@ -131,7 +131,7 @@ class LaneTest(Project):
         for name in ("guard.jsonl", "notify-state.json", "notifications.jsonl", "checkin.json",
                      "notify-state.json.lock", "notify-state.json.4242.tmp", "guard.jsonl.4242.tmp",
                      "runs.jsonl", "runner-state.json", "runner-state.json.lock", "runner.lock", "push.lock",
-                     "status-page.4242.tmp"):
+                     "page.lock", "status-page.4242.tmp"):
             self.path("board/metrics/" + name).write_text("{}\n")
         self.assertFalse(self.outside("literature-scout"))
         for name in ("notes.lock", "work.tmp", "notify-state.json.lock.md", "sub/notify-state.json.lock"):

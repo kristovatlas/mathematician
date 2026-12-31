@@ -20,10 +20,19 @@ to be pushed": the runner reports it as a backup that fails.
 
 What a push does and does not do:
 
-- It pushes one branch, forward only, and no tags. It never forces, and it
-  never fetches, pulls or merges. If the branch on the remote has commits
-  this one does not have, the push is refused by git, that is reported,
-  and a person brings the two together.
+- It pushes one branch of this repository, forward only: no tags, and no
+  repository that this one holds inside it, whatever git is set to push
+  along. It never forces, and it never fetches, pulls or merges. If the
+  branch on the remote has commits this one does not have, the push is
+  refused by git, that is reported, and a person brings the two together.
+- Where pushes go is the human's to say, and a session can write to
+  board/runner.json and to git's settings. So when a session begins the
+  runner keeps a fingerprint of the "push" setting and of the addresses
+  git has for that remote. Until that run is on record, and after a run
+  that stopped the runner until "resume", a push is made only if both are
+  what they were. If they are not, nothing is pushed, by a pass or by
+  "now", and that is reported as a backup that fails. A change to them
+  while a session ran stops the runner, whoever made it.
 - It runs the hooks of the repository, so a check that a project makes
   before every push is made before this one too.
 - After a session that made commits, the runner first commits the status
@@ -51,14 +60,21 @@ on the remote from this machine, which holds a credential that can push:
 on the code host, the branch should allow neither deletion nor a forced
 push. That is the human's to set.
 
+"show" and "now" ask the remote where its branch is at every address that
+a push goes to, which need not be the address it is fetched from. They
+name an address by its place in git's list and never by the address.
+
 Not covered: work that is not committed yet, commits on other branches,
-tags and stashes, the tools' own records under board/metrics/, and
-anything kept outside the repository.
+tags and stashes, the commits of a repository inside this one, the tools'
+own records under board/metrics/, and anything kept outside the
+repository.
 
 Standard library only.
 """
 import argparse
 import errno
+import functools
+import hashlib
 import json
 import os
 import re
@@ -106,6 +122,10 @@ OTHER_BRANCH = "the working tree is on another branch than the one that is pushe
 NO_REPOSITORY = "git could not be run, or could not read the repository"
 UNSURE = "git did not say what became of the push"
 SETTING = "the \"push\" setting in board/runner.json cannot be used as it stands; run.py check says why"
+CHANGED = ("where pushes go is not what it was when the last session began: the \"push\" setting in "
+           "board/runner.json or the address of the remote was changed, and a session may have done it. Nothing "
+           "is pushed until a person has looked and run: run.py resume")
+PAGE_FAILED = "the status page could not be written or committed for the push"
 LOCKED = "an earlier push from this machine has not ended, so no other is made (board/metrics/push.lock is held)"
 
 
@@ -120,11 +140,27 @@ def typed(push, key):
     return value.strip() if isinstance(value, str) else ""
 
 
+@functools.lru_cache(maxsize=64)
+def a_branch(value):
+    """Would git take this for the name of a branch? Git is asked, with
+    the full name of the reference: its rules are about every part
+    between two slashes, and a name it would never take can never be the
+    branch the working tree is on."""
+    if value.startswith(("-", "/")) or value.endswith(("/", ".lock")) or NO_BRANCH_HAS.search(value):
+        return False
+    try:
+        asked = subprocess.run(["git", "check-ref-format", f"refs/heads/{value}"], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=30, env=environment())
+    except (OSError, subprocess.SubprocessError):
+        return True                     # git cannot be asked here; the rougher rule above is what there is
+    return asked.returncode == 0
+
+
 def fits(key, value):
     """Could this be the name of a remote, or of a branch?"""
     if key == "remote":
         return bool(NAME.match(value))
-    return not (value.startswith(("-", "/")) or value.endswith(("/", ".lock")) or NO_BRANCH_HAS.search(value))
+    return a_branch(value)
 
 
 def named(push, key):
@@ -247,8 +283,59 @@ def in_progress(top):
 
 
 def head(top):
+    """The commit the working tree is at, or "" on a branch that has no
+    commit yet. A HEAD that names a commit which cannot be read is neither:
+    that raises CannotCheck, and nothing is said to be pushed."""
     found = git(top, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    return found.stdout.strip() if found.returncode == 0 else ""
+    if found.returncode == 0:
+        return found.stdout.strip()
+    on = git(top, "symbolic-ref", "--quiet", "HEAD")
+    if on.returncode == 0 and git(top, "rev-parse", "--verify", "--quiet", on.stdout.strip()).returncode != 0:
+        return ""                       # the branch does not exist yet: nothing was committed
+    raise check_writes.CannotCheck("the commit the working tree is at cannot be read")
+
+
+def push_urls(top, remote):
+    """The addresses that a push to this remote goes to, as git resolves
+    them, or None if git does not say. They are never kept, shown or sent:
+    an address can hold a password."""
+    asked = git(top, "remote", "get-url", "--push", "--all", remote)
+    found = [line for line in asked.stdout.splitlines() if line.strip()]
+    return found if asked.returncode == 0 and found else None
+
+
+def mark(harness, push):
+    """A fingerprint of where pushes go as things stand: what the setting
+    names, and the addresses git has for that remote. It is what the
+    runner keeps when a session begins, in place of the things themselves."""
+    urls = None
+    if named(push, "remote"):
+        try:
+            urls = push_urls(repository(harness)[0], named(push, "remote"))
+        except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
+            pass
+    text = json.dumps([typed(push, "remote"), typed(push, "branch"), urls])
+    return hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest()
+
+
+def held_to(state):
+    """The fingerprint that pushes are held to, or None when they follow
+    the setting as it stands. From the moment a session begins until its
+    run is on record, and after a run that stopped the runner until a
+    person says "resume", pushes go where they went when it began or
+    nowhere: a session can write to board/runner.json and to git's own
+    settings, and must not be able to send the work somewhere new."""
+    for key in ("pending", "halted"):
+        entry = state.get(key)
+        if isinstance(entry, dict) and isinstance(entry.get("push_mark"), str):
+            return entry["push_mark"]
+    return None
+
+
+def moved(harness, push, state=None):
+    """Are pushes held to a destination that is not the one set now?"""
+    held = held_to(runrecord.read_state(harness) if state is None else state)
+    return held is not None and held != mark(harness, push)
 
 
 def standing(harness, push, state=None):
@@ -261,8 +348,10 @@ def standing(harness, push, state=None):
              "unread": push is None}
     kept = (runrecord.read_state(harness) if state is None else state).get("push") or {}
     same = kept.get("remote") == found["remote"]
-    # a failure on record is shown also when the setting names nothing usable, or cannot be read at all
-    if (same or not isinstance(push, dict)) and runrecord.number(kept.get("failed_ts")):
+    # a failure on record is shown also when the setting names nothing usable, or cannot be read at all,
+    # and whatever the setting says now if the failure is that the setting was changed
+    if ((same or not isinstance(push, dict) or kept.get("why") == CHANGED)
+            and runrecord.number(kept.get("failed_ts"))):
         found["failed"], found["why"] = kept["failed_ts"], str(kept.get("why") or UNSURE)
     if same and isinstance(kept.get("page_why"), str):
         found["page"] = kept["page_why"]
@@ -348,9 +437,14 @@ def push_now(harness, push, now=None, force_try=False, seconds=None):
     remote already), "busy" (another pass is pushing), "pushed" or
     "failed". Whatever fails is put on record. Never raises for anything
     git or the remote does."""
+    now = time.time() if now is None else now
+    if moved(harness, push):
+        # kept beside what is on record about the destination that was approved, which stays as it is
+        keep(harness, lambda entry: entry.update(
+            why=CHANGED, failed_ts=entry["failed_ts"] if runrecord.number(entry.get("failed_ts")) else now))
+        return "failed", CHANGED
     if not wanted(push):
         return "off", None
-    now = time.time() if now is None else now
     remote, branch = named(push, "remote"), ""
 
     def failed(why):
@@ -401,8 +495,10 @@ def push_now(harness, push, now=None, force_try=False, seconds=None):
                         keep(harness, lambda entry: entry.update(busy_ts=now), remote)
                     return "busy", None
         try:
-            done = git_remote(top, "push", "--porcelain", "--no-follow-tags", "--", remote,
-                              f"refs/heads/{branch}:refs/heads/{branch}", timeout=seconds)
+            # this repository's branch and nothing else: no tags, and no repository that this one holds
+            # inside it, whatever git is set to push along
+            done = git_remote(top, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--",
+                              remote, f"refs/heads/{branch}:refs/heads/{branch}", timeout=seconds)
         except subprocess.TimeoutExpired:
             return failed(SLOW)
         except OSError:
@@ -467,27 +563,37 @@ def page_lines(harness, push):
             "have the page on the remote"]
 
 
-def remote_head(harness, push, seconds=20):
-    """Ask the remote where its branch is. (the commit or "" if the branch
-    is not there, whether this branch contains it) or None if it did not
-    answer. Asks only; nothing in the repository changes."""
+def remote_heads(harness, push, seconds=20):
+    """Ask where the branch is at every address that a push to the remote
+    goes to. A remote can be fetched from one address and pushed to
+    another, or to several, so asking it by its name would ask the wrong
+    one. Returns a list with one entry for each address, in git's order:
+    (the commit or "" if the branch is not there, whether this branch
+    contains it), or None for an address that did not answer. Returns
+    None if git does not say what the addresses are. Asks only: nothing
+    in the repository changes, and no address is kept or shown."""
     try:
         top, _ = repository(harness)
         branch = named(push, "branch") or current_branch(top)
-        if not branch:
-            return None
-        asked = git_remote(top, "ls-remote", "--heads", "--", named(push, "remote"), f"refs/heads/{branch}",
-                           timeout=seconds)
-        if asked.returncode != 0:
-            return None
-        found = asked.stdout.split()
-        if not found:
-            return "", True
-        there = found[0]
-        holds = git(top, "merge-base", "--is-ancestor", there, "HEAD").returncode == 0
-        return there, holds
+        urls = push_urls(top, named(push, "remote")) if branch else None
     except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
         return None
+    if not urls:
+        return None
+    answers = []
+    for url in urls:
+        try:
+            asked = git_remote(top, "ls-remote", "--heads", "--", url, f"refs/heads/{branch}", timeout=seconds)
+            found = asked.stdout.split()
+            if asked.returncode != 0:
+                answers.append(None)
+            elif not found:
+                answers.append(("", True))
+            else:
+                answers.append((found[0], git(top, "merge-base", "--is-ancestor", found[0], "HEAD").returncode == 0))
+        except (OSError, subprocess.SubprocessError):
+            answers.append(None)
+    return answers
 
 
 def describe(found, now):
@@ -522,18 +628,31 @@ def remote_lines(harness, push):
     known = standing(harness, push)
     if not known["branch"]:
         return ["the working tree is on no branch, so the remote was not asked where its branch is"]
-    there = remote_head(harness, push)
+    answers = remote_heads(harness, push)
+    if answers is None:
+        return ["git did not say which address a push to the remote goes to, so the remote was not asked where "
+                "its branch is"]
+    if len(answers) == 1:
+        return [one_answer(harness, known, answers[0])]
+    # one line for each, by its place in git's list and never by the address itself
+    return [f"a push to the remote goes to {len(answers)} addresses, and each was asked"] + [
+        f"address {count} of {len(answers)}: {one_answer(harness, known, there)}"
+        for count, there in enumerate(answers, 1)]
+
+
+def one_answer(harness, known, there):
+    """What one address of the remote said about its branch, as a line for a person."""
     if there is None:
-        return ["the remote did not answer when asked where its branch is"]
+        return "the remote did not answer when asked where its branch is"
     if there[0] == "":
         if known["pushed"]:
-            return [f"WARNING: the remote does not have the branch, though it was pushed there on "
+            return (f"WARNING: the remote does not have the branch, though it was pushed there on "
                     f"{runrecord.stamp(known['pushed'])}: it was removed on the remote. \"backup.py now\" "
-                    f"pushes it again"]
-        return ["the remote has no such branch yet; the first push makes it"]
+                    f"pushes it again")
+        return "the remote has no such branch yet; the first push makes it"
     if not there[1]:
-        return ["WARNING: the branch on the remote is at a commit this branch does not contain. A push will be "
-                "refused until a person has brought the two together"]
+        return ("WARNING: the branch on the remote is at a commit this branch does not contain. A push will be "
+                "refused until a person has brought the two together")
     behind = None
     try:
         counted = git(repository(harness)[0], "rev-list", "--count", f"{there[0]}..HEAD")
@@ -541,9 +660,9 @@ def remote_lines(harness, push):
     except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
         pass
     if behind == 0:
-        return [f"the branch on the remote is at {there[0][:12]}, the commit this branch is at"]
-    return [f"the branch on the remote is at {there[0][:12]}, which this branch contains"
-            + (f"; it lacks {behind} commit{'s' if behind != 1 else ''} made here" if behind else "")]
+        return f"the branch on the remote is at {there[0][:12]}, the commit this branch is at"
+    return (f"the branch on the remote is at {there[0][:12]}, which this branch contains"
+            + (f"; it lacks {behind} commit{'s' if behind != 1 else ''} made here" if behind else ""))
 
 
 def load_push(harness):

@@ -491,9 +491,29 @@ What is checked, and how far to trust it.
 - Between two daily pushes the runner goes by its own record of what it
   pushed. A branch removed or set back on the remote in that time is
   found by the next daily push, or by `backup.py show`.
-- The record is kept by the name of the remote. If the address behind
-  that name is changed, the runner does not notice until the next commit
-  or the next daily push, which then goes to the new address.
+- Where pushes go is compared with a fingerprint taken when a session
+  begins: of the setting, and of the addresses git gives for the remote.
+  That holds the runner's own pushes, and `backup.py now`, from the start
+  of a session until its run is on record, and after a run that stopped
+  the runner until `resume`. It does not hold a session that runs git
+  itself, and it does not notice an address that is changed between
+  sessions, by hand or by a program that a session left running: the
+  next push then goes to the new address. A session that changes only
+  how git reaches the same address, such as a proxy, a login or a hook
+  of the repository, is not noticed either. A change that a person makes
+  while a session runs is taken for the session's, and if git cannot say
+  what the addresses are at the moment a session ends, that reads as a
+  change too: either way the runner stops until `resume`.
+- Git is told to push no repository that this one holds inside it. A
+  project that keeps work in such a repository backs it up itself.
+- The remote is asked where its branch is at each address a push goes
+  to, by that address. Settings that git keeps under the remote's name,
+  other than its addresses, do not apply to that question, so an address
+  that answers a push may not answer it.
+- Writers of the status page are kept apart by a file lock where the
+  system has one: a pass does not write the page while another commits
+  it for the remote. Elsewhere the page that is committed can be the one
+  another pass wrote in that moment.
 - A push that needs more than two minutes never completes from a pass,
   and is reported each time. `backup.py now` gives it half an hour.
 - A commit of the status page that a hook holds up for five minutes is

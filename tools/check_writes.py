@@ -100,6 +100,7 @@ REQUEST = re.compile(r"board/inbox/alert[^/]*\Z", re.I)
 # how the files stood when a session began
 LOCKS = (
     r"notify-state\.json\.lock",
+    r"page\.lock",
     r"push\.lock",
     r"runner\.lock",
     r"runner-state\.json\.lock",

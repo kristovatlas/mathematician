@@ -102,6 +102,9 @@ board and your memory disagree, the board is right.
   Do not push, fetch, pull or merge yourself, and do not change a commit
   once it is made, by amending or rebasing: it may already be on the
   remote, and a branch that was rewritten cannot be pushed forward.
+  Where the work is pushed to is the human's to say: leave the
+  repository's remotes and their addresses as they are. The runner
+  stops, and pushes nothing, when a session has changed them.
 - **Long computations go through `./tools/job.py`.** Before starting one,
   state what you expect and what each outcome would change. Before you
   trust a search that came back empty, run it on a case where the answer

@@ -399,9 +399,19 @@ is switched off.
 - **Forward only, one branch, no tags.** It never forces, and it never
   fetches, pulls or merges. If the branch on the remote has commits this
   one does not have, git refuses the push, you are told, and you bring
-  the two together. Tags are not pushed, whatever git is set to do with
-  them. If the remote has more than one address to push to, the push
-  counts only when every one of them took the branch.
+  the two together. Tags are not pushed, and neither is a repository
+  that this one holds inside it, whatever git is set to do with them. If
+  the remote has more than one address to push to, the push counts only
+  when every one of them took the branch.
+- **Where pushes go is yours to say.** A session can write to
+  `board/runner.json` and to git's own settings. When a session begins,
+  the runner keeps a fingerprint of the `push` setting and of the
+  addresses git has for that remote. Until that run is on record, a push
+  is made only if both are still what they were, and a change to either
+  while the session ran stops the runner, whoever made it. From then on
+  nothing is pushed, and you are told that the backup fails, until you
+  have looked and run `run.py resume`. A push to the place you set goes
+  on as before, during a session and while the runner is stopped.
 - **Two minutes a push.** A push made by a pass is ended after two minutes and
   reported. The first push of a large repository is better made by hand:
   `python3 ./tools/backup.py now` gives it half an hour.
@@ -418,14 +428,16 @@ is switched off.
   nowhere, because it can hold the address of the remote and an address
   can hold a password. You see one of a few fixed sentences.
   `python3 ./tools/backup.py now` tries at once and asks the remote
-  where its branch is, also when the push fails. Run it once the way
+  where its branch is, also when the push fails. It asks at every
+  address that a push goes to, and names none of them. Run it once the way
   the timer will run the runner, as that user and with that `PATH`: a
   push that works in your terminal can fail there for want of the
   program that holds your login.
 
 Three things this does not do. It does not cover work that is not
 committed yet, so the roles are told to commit as they go; nor commits
-on other branches, tags or stashes. It does not cover the tools' own
+on other branches, tags, stashes or the commits of a repository inside
+this one. It does not cover the tools' own
 records under `board/metrics/`, which are kept out of git. And it does not protect the copy on the remote from this machine,
 which holds a credential that can push: on the code host, set the branch
 to allow neither deletion nor a forced push. A branch other than your

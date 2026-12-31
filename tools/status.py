@@ -28,7 +28,9 @@ Standard library only.
 """
 import argparse
 import calendar
+import contextlib
 import difflib
+import errno
 import hashlib
 import html
 import json
@@ -53,6 +55,11 @@ import models  # noqa: E402
 import notify  # noqa: E402
 import runrecord  # noqa: E402
 from board import field, first_line, one_line, read, read_json, sections, stamp  # noqa: E402
+
+try:
+    import fcntl
+except ImportError:                 # no file locks here: two writers of the page are then not kept apart
+    fcntl = None
 
 DEFAULT_DAYS = 7
 GUARD_STALE_MINUTES = 30
@@ -263,24 +270,53 @@ class Repo:
 def write_page(harness, page):
     """Put the status page in its place, whole or not at all. The text is
     written beside the tools' records and moved into place, so a reader, or
-    a commit of the page, never meets half a page; and if a link stands
-    where the page belongs, the link is replaced and what it points at is
-    left alone."""
+    a commit of the page, never meets half a page, and a write that fails
+    leaves the page that was there. The page keeps the permissions it had.
+    If a link stands where the page belongs, the link is replaced and what
+    it points at is left alone. Raises OSError."""
     target = Path(harness) / "board" / "STATUS.md"
     beside = Path(harness) / "board" / "metrics" / f"status-page.{os.getpid()}.tmp"
     beside.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        beside.write_bytes(textio.encoded(page))
-        os.replace(beside, target)
-    except OSError:
-        try:
-            beside.unlink()
-        except OSError:
-            pass
-        if target.is_symlink():
-            raise
-        target.write_bytes(textio.encoded(page))        # the two are on different file systems: write in place
+    textio.write_whole(target, textio.encoded(page), beside)
     return target
+
+
+@contextlib.contextmanager
+def page_lock(harness, wait=0):
+    """Hold the page for one writer. Gives True when this program may
+    write it, and False when another holds it and `wait` seconds were not
+    enough: a pass that commits the page for the remote holds it from
+    writing that page until the commit is made, so that the page it
+    commits is the one it wrote. Where there are no file locks, or the
+    lock file cannot be made, every writer is let through as before."""
+    handle = None
+    try:
+        path = runrecord.metrics(harness) / "page.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a") if fcntl is not None else None
+    except OSError:
+        handle = None
+    if handle is None:
+        yield True
+        return
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mine = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                    mine = True         # no locks are to be had here
+                    break
+                if time.monotonic() >= deadline:
+                    mine = False
+                    break
+                time.sleep(0.05)
+        yield mine
+    finally:
+        handle.close()
 
 
 def json_lines(path):
@@ -692,7 +728,8 @@ def build(data):
     # the push that carried it went through
     if saved["failed"] and not (data.get("page_for_remote") and saved["on"]):
         # reasons that are about the setting or about where the working tree is, and not about one push
-        held = not saved["on"] or saved["why"] in (backup.SETTING, backup.OTHER_BRANCH, backup.NO_BRANCH)
+        held = not saved["on"] or saved["why"] in (backup.SETTING, backup.OTHER_BRANCH, backup.NO_BRANCH,
+                                                   backup.CHANGED)
         if saved["waiting"]:
             waits = (f"{saved['waiting']} commit{'s' if saved['waiting'] != 1 else ''} made since the last push "
                      f"that worked {'are' if saved['waiting'] != 1 else 'is'} not on the remote"
@@ -1004,7 +1041,12 @@ def main(argv=None):
             target = Path(args.out)
             target.write_bytes(textio.encoded(page))
         else:
-            target = write_page(harness, page)
+            with page_lock(harness, wait=10) as mine:
+                if not mine:
+                    print("the status page is being committed by a pass of the runner at this moment, which "
+                          "writes it again when that is done; nothing was written")
+                    return 1
+                target = write_page(harness, page)
         print(f"wrote {target}")
     if args.html:
         Path(args.html).write_bytes(textio.encoded(to_html(blocks)))

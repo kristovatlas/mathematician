@@ -237,6 +237,7 @@ SIGNOFFS = "board/gates.json"
 MACHINE = ("disk", "memory", "memory stall", "load", "log")    # guard alerts that mean: start nothing more
 SET_BY_RUNNER = ("MATHEMATICIAN_ROLE", "MATHEMATICIAN_HARNESS")    # in the environment of every session
 GRACE_SECONDS = 20          # between asking a session to end and ending it
+PAGE_WAIT = 30              # how long the commit of the page waits for another writer of the page to finish
 MOST_LISTED = 50            # names kept in one field of a run's record; the rest are counted
 UNFINISHED = "was not recorded to its end"
 # what "stop --now" sends a runner: end the session that is running, and go on. Where the system has no
@@ -1029,8 +1030,13 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
             raise HeldBack("the runner was stopped while this pass was choosing")
         if by == "runner" and state["roles"].get(role, {}).get("by_hand") is True:
             raise HeldBack(f"{role} was held back by hand while this pass was choosing")
-        state.update(pending={"ts": started, "role": role, "by": by})
+        # where pushes go at this moment, or where they went before a run that stopped the runner: until
+        # this run is on record, and after it if it stops the runner, they go there or nowhere
+        held = backup.held_to(state)
+        approved["push"] = held if held is not None else backup.mark(harness, settings.get("push"))
+        state.update(pending={"ts": started, "role": role, "by": by, "push_mark": approved["push"]})
 
+    approved = {}
     runrecord.change_state(harness, mark)
     folder = logs_dir(harness, settings)
     folder.mkdir(parents=True, exist_ok=True)
@@ -1143,6 +1149,13 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
         lost = f"cannot be compared with how it stood before ({board.one_line(str(exc))[:200]})"
     if lost:
         notes.append(f"the record of runs {lost}; it held the runs that the day's allowance counts")
+    try:                                # do pushes still go where they went when the session began?
+        went = backup.mark(harness, load(harness).get("push")) != approved.get("push")
+    except Exception:
+        went = True                     # the settings cannot be read any more: not the ones it began under
+    if went:
+        notes.append("where pushes go is not what it was when the session began: the \"push\" setting or the "
+                     "address of the remote was changed")
 
     usage = tokens = None
     if how == "stopped":
@@ -1196,11 +1209,22 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
     except Exception:
         pass                            # old output staying a little longer is no reason to lose the record
     # for after(), and not part of the record: the mark this run was begun under, and what it could not vouch for
-    record.update(mark=started, unchecked=seen["unchecked"], runs_lost=lost)
+    record.update(mark=started, unchecked=seen["unchecked"], runs_lost=lost, push_mark=approved.get("push"),
+                  push_moved=went)
     return record
 
 
 # ---------------------------------------------------------------- after a session
+
+def halt(state, when, why, push_mark=None):
+    """Write into the state that the runner has stopped. Where pushes were
+    going when the run that stopped it began is kept with the stop, and a
+    stop made on top of such a stop keeps it too: only "resume" lets
+    pushes follow a setting that was changed since."""
+    before = state["halted"].get("push_mark") if isinstance(state["halted"], dict) else None
+    kept = before if isinstance(before, str) else push_mark
+    state["halted"] = dict({"ts": when, "why": why}, **({"push_mark": kept} if isinstance(kept, str) else {}))
+
 
 def say(harness, title, message, key, priority=3, full=None):
     """Tell the human once. Never raises: the record of the run must stand.
@@ -1245,6 +1269,10 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
         stops.append(f"the session of {role} that began {record['ts']} could not be held against its lane: "
                      f"{' and '.join(record['unchecked'])} could not be checked. The status page has the reason. "
                      f"Look at what it changed")
+    if record.get("push_moved"):
+        stops.append(f"where pushes go was changed while {role} was running (the run that began {record['ts']}): "
+                     f"the \"push\" setting in board/runner.json, or the address of the remote. Nothing is pushed "
+                     f"until you have looked at both")
     if record.get("runs_lost"):
         stops.append(f"while {role} was running (the run that began {record['ts']}) the record of runs "
                      f"{record['runs_lost']}, so the day's allowance no longer counts the runs before it. Look at "
@@ -1260,7 +1288,7 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
                          f"gone. Look at board/metrics/, and make again any stop that should still hold")
         state["pending"] = None
         if stops:
-            state["halted"] = {"ts": now, "why": "; and ".join(stops)}
+            halt(state, now, "; and ".join(stops), record.get("push_mark"))
         if by != "runner":
             return
         mine = state["roles"].setdefault(role, {})
@@ -1338,6 +1366,11 @@ def push_work(harness, settings, out, now=None):
         return                          # the settings could not be read: what is on record about the push stands
     push = settings["push"]
     try:
+        if backup.moved(harness, push):
+            # also when the setting now names nothing: a backup that a session switched off is a backup that fails
+            backup.push_now(harness, push, now=now)
+            out(f"run: NOT BACKED UP: {backup.CHANGED}")
+            return
         if backup.problems(push, harness)[0]:
             # a push was asked for and cannot be made. That is a failure of the backup like any other, and the
             # runner says so on every pass, also while it is switched off and nothing else looks at its settings
@@ -1366,10 +1399,18 @@ def page_for_the_remote(harness, settings, record, out, now=None):
     if not (backup.wanted(push) and record.get("commits")) or backup.problems(push, harness)[0]:
         return
     try:
-        data = status.gather(harness, now=now)
-        data["page_for_remote"] = True
-        status.write_page(harness, status.to_markdown(status.build(data)))
-        made = backup.commit_page(harness, push)
+        if backup.moved(harness, push):
+            return                      # nothing is pushed, so no page is committed for a push
+        # No other writer of the page gets in between the page being written and its commit: a pass that
+        # finds a session running still rewrites the page, and its page is not the one for the remote.
+        with status.page_lock(harness, wait=PAGE_WAIT) as mine:
+            if not mine:
+                made = "the status page was being written by another program and was not committed"
+            else:
+                data = status.gather(harness, now=now)
+                data["page_for_remote"] = True
+                status.write_page(harness, status.to_markdown(status.build(data)))
+                made = backup.commit_page(harness, push)
         # kept as well as said: nobody reads what a pass under a timer prints
         backup.keep(harness, lambda entry: entry.update(page_why=made if isinstance(made, str) else None),
                     backup.named(push, "remote"))
@@ -1377,6 +1418,11 @@ def page_for_the_remote(harness, settings, record, out, now=None):
             out(f"run: {made}; the push goes without it")
     except (Exception, SystemExit) as exc:      # the session is on record by now: whatever goes wrong with the
         out(f"run: the status page could not be committed for the push: {exc}")     # page, the pass goes on
+        try:                            # and it is kept, as a fixed sentence: the page on the remote is an older one
+            backup.keep(harness, lambda entry: entry.update(page_why=backup.PAGE_FAILED),
+                        backup.named(push, "remote"))
+        except Exception:
+            pass
 
 
 def housekeeping(harness, settings, out, now=None):
@@ -1410,7 +1456,11 @@ def housekeeping(harness, settings, out, now=None):
         out(f"run: the sweep could not be run: {exc}")
     try:
         blocks = status.build(status.gather(harness, now=now))
-        status.write_page(harness, status.to_markdown(blocks))
+        with status.page_lock(harness) as mine:
+            if mine:
+                status.write_page(harness, status.to_markdown(blocks))
+            else:                       # a pass is committing the page for the remote, and writes it again after
+                out("run: the status page is being committed by another pass and was left as it is")
         page = settings.get("status_html") if isinstance(settings, dict) else None
         page = home(page) if isinstance(page, str) and page.strip() else None
         # a full path only: a pass is started from wherever the timer is, and must not leave a page there
@@ -1579,7 +1629,7 @@ def once(harness, now=None, out=tell):
         if why is not None:
             # this pass holds the lock, so no session of this runner is at work: the mark is of a run that is over
             try:
-                runrecord.change_state(harness, lambda state: state.update(halted={"ts": when, "why": why}))
+                runrecord.change_state(harness, lambda state: halt(state, when, why))
             except (OSError, runrecord.Unreadable) as exc:
                 out(f"run: the stop could not be written down ({exc}); it holds for this pass all the same")
             out(f"run: the runner has stopped: {why}{ending}")
@@ -1589,8 +1639,7 @@ def once(harness, now=None, out=tell):
             why = ("the installed roles and tools differ from the checkout the runner is run from ("
                    + ", ".join(differs[:8]) + "). Update the install from that checkout, or put back what changed")
             try:
-                runrecord.change_state(harness, lambda state: state["halted"] is None and state.update(
-                    halted={"ts": when, "why": why}))
+                runrecord.change_state(harness, lambda state: state["halted"] is None and halt(state, when, why))
             except (OSError, runrecord.Unreadable) as exc:
                 out(f"run: the stop could not be written down ({exc}); it holds for this pass all the same")
                 out(f"run: the runner has stopped: {why}. Start it again with: run.py resume")
@@ -1723,7 +1772,7 @@ def start(harness, role, profile=None, out=tell):
         for note in record["notes"]:
             out(f"  {note}")
         if (record["own_files_changed"] or record.get("unrecorded") or record.get("unchecked")
-                or record.get("runs_lost")):
+                or record.get("runs_lost") or record.get("push_moved")):
             out("run: the runner has stopped because of this run and starts nothing until: run.py resume")
         page_for_the_remote(harness, settings, record, out)
     finally:
@@ -1796,8 +1845,7 @@ def stop(harness, role=None, now_too=False, out=tell):
     saved = True
     try:
         if role is None:
-            runrecord.change_state(harness, lambda state: state.update(
-                halted={"ts": when, "why": "stopped by hand"}))
+            runrecord.change_state(harness, lambda state: halt(state, when, "stopped by hand"))
             out("the runner will start nothing until: run.py resume")
         else:
             runrecord.change_state(harness, lambda state: state["roles"].setdefault(role, {}).update(by_hand=True))
