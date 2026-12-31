@@ -3045,6 +3045,49 @@ class FourthReviewTest(Base):
         self.assertFalse((self.repo / "outside.txt").exists())
         self.assertIsNone(self.state()["pending"])
 
+    def test_positive_control_a_repository_with_no_commit_under_the_lock_starts_no_session(self):
+        """The pass saw a commit before it took the lock. If there is none when the session would begin,
+        there is nothing to hold its commits against, and it is not begun."""
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"write": "outside.txt"},
+                                {"commit": "not mine to change\n\nRole: verifier", "paths": ["outside.txt"]}]})
+        real, asked = run.head, []
+
+        def none_the_second_time(git):
+            asked.append(len(asked) + 1)
+            return None if len(asked) == 2 else real(git)
+
+        with mock.patch.object(run, "head", none_the_second_time):
+            code, said = self.once(now=self.now)
+        self.assertEqual(asked[:2], [1, 2])                 # once before the lock, once under it
+        self.assertIn("run: the session of verifier could not be set up: the project's repository has no commit",
+                      said)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.repo / "outside.txt").exists())
+        self.assertIsNone(self.state()["pending"])
+
+    def test_positive_control_a_git_that_does_not_say_what_it_ignores_is_not_taken_for_yes(self):
+        mine, kept = self.repo / "notes.log", self.board / "metrics" / "runner-state.json"
+        self.assertEqual(run.open_to_git(self.repo, [mine, kept]), [mine])     # one is ignored and one is not
+        real = subprocess.run
+
+        def fails(argv, *args, **how):
+            if "check-ignore" in argv:
+                return subprocess.CompletedProcess(argv, 128, b"", b"fatal: unable to read the index\n")
+            return real(argv, *args, **how)
+
+        with mock.patch.object(run.subprocess, "run", fails):
+            with self.assertRaises(run.check_writes.CannotCheck) as raised:
+                run.open_to_git(self.repo, [kept])
+            self.assertIn("git could not say whether it ignores", str(raised.exception))
+            self.note()
+            self.commit("a note")
+            self.plan({"verifier": self.handles_note()})
+            code, said = self.once(now=self.now)
+        self.assertIn("NOT READY: git could not say whether it ignores", said)
+        self.assertEqual(self.calls(), [])
+
     def test_positive_control_history_that_git_cannot_vouch_for_is_not_called_rewritten(self):
         self.note()
         self.commit("a note")
@@ -3058,6 +3101,27 @@ class FourthReviewTest(Base):
                             for note in record["notes"]), record["notes"])
         self.assertIn("could not be held against its lane: its commits could not be checked",
                       self.state()["halted"]["why"])
+
+    def test_positive_control_the_three_questions_about_history_tell_no_from_no_answer(self):
+        """The branch, whether the start is still part of the history, and the commits since: for each,
+        git has a status that means no, and any other failure is no answer at all."""
+
+        class Answer:
+            def __init__(self, status, printed=b""):
+                self.status, self.printed = status, printed
+
+            def raw(self, *args):
+                return subprocess.CompletedProcess(args, self.status, self.printed, b"")
+
+        self.assertEqual(run.branch(Answer(0, b"refs/heads/main\n")), "refs/heads/main")
+        self.assertIsNone(run.branch(Answer(1)))            # on no branch
+        self.assertIs(run.still_holds(Answer(0), "0" * 40), True)
+        self.assertIs(run.still_holds(Answer(1), "0" * 40), False)
+        self.assertEqual(run.commits_since(Answer(0, b"one\n\nRole: lead\n\x1e"), "0" * 40), {"lead": 1})
+        for ask in (run.branch, lambda git: run.still_holds(git, "0" * 40),
+                    lambda git: run.commits_since(git, "0" * 40)):
+            with self.assertRaises(run.check_writes.CannotCheck):
+                ask(Answer(128))
 
 
 if __name__ == "__main__":
