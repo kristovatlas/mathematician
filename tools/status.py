@@ -379,7 +379,7 @@ def number(value):
 
 def gather(harness, now=None, days=None):
     """Everything the page shows, as plain data."""
-    harness = Path(harness)
+    harness = Path(harness).resolve()   # as git names it: the paths below are held against the repository's top
     board = harness / "board"
     now = time.time() if now is None else now
     repo = Repo(harness)

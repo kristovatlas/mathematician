@@ -681,6 +681,27 @@ class HistoryTest(Project):
         self.assertEqual(done.returncode, 1)
         self.assertIn(f"outside the lane of 'lead' in commit {sha[:12]}: harness/board/DIRECTION.md", done.stdout)
 
+    def test_positive_control_a_commit_with_no_parent_is_held_against_its_role_too(self):
+        """A history that another was merged into holds a commit with no parent. All that is in it is
+        its own, and it is compared with a tree that holds nothing."""
+        other = Path(self.tmp.name) / "other"
+        (other / "harness" / "roles").mkdir(parents=True)
+        (other / "harness" / "roles" / "one-more.md").write_text("a role that nobody installed\n")
+        for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@example.invalid"],
+                     ["config", "user.name", "t"], ["add", "-A"],
+                     ["commit", "-q", "-m", "from elsewhere\n\nRole: lead"]):
+            subprocess.run(["git", "-C", str(other), *args], check=True, capture_output=True)
+        root = subprocess.run(["git", "-C", str(other), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
+        self.git("fetch", "-q", str(other), "main")
+        self.git("merge", "-q", "--allow-unrelated-histories", "-m", "brought in\n\nRole: lead", "FETCH_HEAD")
+        self.assertEqual(self.git("rev-list", "--parents", "-n", "1", root).split(), [root])    # it has no parent
+        done = self.since()
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"outside the lane of 'lead' in commit {root[:12]}: harness/roles/one-more.md", done.stdout)
+        self.assertIn("2 commits, 1 changes outside a lane", done.stdout)
+
     def test_each_commit_is_held_against_its_own_role(self):
         self.path("board/DIRECTION.md").write_text("the review's\n")
         self.commit("review", "direction-review")

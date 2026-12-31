@@ -147,6 +147,9 @@ class Git:
     def lines(self, *args, strict=False):
         return [entry for entry in self(*args, strict=strict).split("\0") if entry]
 
+    def empty_tree(self):
+        return self("hash-object", "-t", "tree", os.devnull).strip()
+
 
 def commit_at(git):
     """The commit the working tree is at, or None on a branch that has no
@@ -165,9 +168,6 @@ def commit_at(git):
     said = (found.stderr or on.stderr).decode("utf-8", "replace").strip()
     raise CannotCheck("git could not say which commit the working tree is at"
                       + (f": {said[:200]}" if said else ""))
-
-    def empty_tree(self):
-        return self("hash-object", "-t", "tree", os.devnull).strip()
 
 
 def pattern_regex(pattern):
