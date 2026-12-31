@@ -1935,6 +1935,9 @@ class SecondReviewTest(Base):
                 first.kill()
             if session:
                 run.end_group(session, signal.SIGKILL)
+            first.wait(timeout=30)
+            for pipe in (first.stdout, first.stderr):       # nothing here reads them, and they are not left open
+                pipe.close()
         said = []                                           # with no run under way, resume takes the mark and says so
         self.assertEqual(run.resume(self.harness, out=said.append), 0)
         self.assertTrue(any(line.startswith("note: the run of verifier that began") for line in said), said)
