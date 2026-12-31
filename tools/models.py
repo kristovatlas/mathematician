@@ -66,9 +66,14 @@ when the guesses from their two names are the same and a family is
 recorded for at most one of them. So a difference is believed when both
 families are recorded, or when the names differ as well.
 
-    models.py set --family MODEL=NAME     record a family for a model
+    models.py set --family MODEL=NAME     record a family for a model that the
+                                          election names
     models.py set --family ROLE=NAME      the same, for the model the role runs on
+                                          when no profile is in use
     models.py set --family MODEL=         take the record away
+
+A record for a model that no role runs on any more does nothing and may
+stay: it counts again when the model is elected again.
 
 "check" exits 1 when a role has no model or the file has a mistake.
 
@@ -432,8 +437,9 @@ def assign(data, roles, default_model=None, models=(), efforts=(), commands=(), 
             model = resolve(data, target).get("model", "")
             if not plain(model):
                 raise SystemExit(f"'{target}' has no model yet, so there is no model to record a family for")
-        else:
-            model = {plain(name): name for name in named_models(data)}.get(plain(target))
+        else:               # a model the election names, or one a family is on record for already
+            known = list(data.get("families", {})) + named_models(data)
+            model = {plain(name): name for name in known}.get(plain(target))
             if not model:
                 raise SystemExit(f"'{target}' is neither a role nor a model that the election names. The roles "
                                  f"are: {', '.join(roles)}. The models are: "

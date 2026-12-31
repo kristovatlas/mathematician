@@ -183,6 +183,12 @@ class ProblemsTest(unittest.TestCase):
                 if name != "no default and a role without a model":     # a mistake in the writing is said alone
                     self.assertFalse(any("no model elected" in line for line in errors), errors)
 
+    def test_positive_control_two_records_for_one_model_are_found_however_they_are_written(self):
+        data = self.good()
+        data["families"] = {"model-a": "a", "MODEL-B": "b", "Model-b ": "c"}
+        errors, _ = models.problems(data, ROLES)
+        self.assertEqual(errors, ["families: 'MODEL-B' and 'Model-b ' are one model's name; keep one of the two"])
+
     def test_a_family_written_into_an_entry_is_told_where_it_goes(self):
         data = self.good()
         data["roles"]["lead"]["family"] = "a"
@@ -333,12 +339,24 @@ class FamilyTest(unittest.TestCase):
         (line,) = self.warned(data)
         self.assertIn("('anthropic')", line)
         self.assertEqual(roles_named(line), list(models.CHECKERS))
+        # the record for the model nobody runs on now does nothing, and can be changed or taken away by name
+        self.assertEqual(data["families"], {"us.openai.gpt-6.3-astra": "OpenAI"})
+        models.assign(data, ROLES, families=["US.OpenAI.GPT-6.3-astra=open ai"])
+        self.assertEqual(data["families"], {"us.openai.gpt-6.3-astra": "open ai"})
+        models.assign(data, ROLES, families=["US.OpenAI.GPT-6.3-astra="])
+        self.assertNotIn("families", data)
+        with self.assertRaises(SystemExit):
+            models.assign(data, ROLES, families=["us.openai.gpt-6.3-astra=open ai"])    # no longer named anywhere
         # a family recorded through a role that takes the default's model, and then the default changes
         data = self.election("gpt-6.3-astra", "us.anthropic.claude-fable")
         models.assign(data, ROLES, families=["verifier=anthropic"])
         self.assertEqual(data["families"], {"us.anthropic.claude-fable": "anthropic"})
         models.assign(data, ROLES, default_model="gpt-6.3-astra-mini")
         self.assertEqual(roles_named(self.warned(data)[0]), list(models.CHECKERS))
+        # a record written by hand in another spelling is replaced, under the name the election uses
+        data = self.election("m-1", "c-1", families={"M-1 ": "one"})
+        models.assign(data, ROLES, families=["M-1=uno"])
+        self.assertEqual(data["families"], {"m-1": "uno"})
         # in one command the family goes to the model the role has after it
         data = self.election("m-1", "c-1")
         models.assign(data, ROLES, models=["lead=m-2"], families=["lead=two"])
