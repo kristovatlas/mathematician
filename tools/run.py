@@ -1411,6 +1411,8 @@ def push_work(harness, settings, out, now=None):
         what, why = backup.push_now(harness, push, now=now)
         if what == "pushed":
             out(f"run: pushed to {backup.named(push, 'remote')}")
+        elif why == backup.AT_WORK:
+            out(f"run: no push in this pass: {why}")        # no failure of the backup: the next pass tries again
         elif what == "failed":
             out(f"run: NOT BACKED UP: {why}")
     except (OSError, ValueError, subprocess.SubprocessError, check_writes.CannotCheck) as exc:
@@ -1879,6 +1881,28 @@ def run_in_progress(harness):
     if handle is None:
         return True
     release(handle, keep=True)
+    return False
+
+
+def lock_is_held(harness):
+    """Is the project's lock held at this moment, for certain? Unlike
+    run_in_progress this takes nothing: it asks only, makes no file, and
+    where a lock cannot be asked about, as on a file system that has
+    none, the answer is no."""
+    if fcntl is None:
+        return False
+    for path in (Path(harness) / "board", lock_path(harness)):
+        try:
+            handle = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                return True
+        finally:
+            os.close(handle)            # which also lets go of what was taken for that moment
     return False
 
 

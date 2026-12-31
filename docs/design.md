@@ -521,6 +521,36 @@ What is checked, and how far to trust it.
   while a session runs is taken for the session's, and if git cannot say
   what the addresses are at the moment a session ends, that reads as a
   change too: either way the runner stops until `resume`.
+- A push goes to the addresses that were compared with the fingerprint,
+  under a remote whose name is made up for that one command. Rules in
+  git's settings that rewrite a part of an address do not apply to it. A
+  rule that rewrites exactly that address, word for word, does, and one
+  written in the moment between the look and the push sends the push
+  where the rule says: git has no switch for its rewriting, and this was
+  tried with git 2.53. Settings that git keeps under the remote's own
+  name, other than its addresses and what it fetches to where, such as a
+  proxy or the program to run on the other side, do not apply to the
+  runner's push or to its question. A hook that runs before a push is
+  given the made-up name where it would be given the remote's. This was
+  tried with plain repositories on the same disk, and not with a tool
+  that stores large files elsewhere.
+- The fingerprint is kept in the runner's state file. A file that cannot
+  be read holds every push back. A file that is taken away, or written
+  anew without the fingerprint, holds a push back only while a runner is
+  at work, which is known by the lock it holds: a pass that meets the
+  runner in the moment before or after its session then prints that it
+  made no push, and the next pass pushes. With the file gone and no
+  runner at work nothing is held, as after a session that stopped the
+  runner, or when the runner has gone and its session has not. The
+  runner that started a session still compares with what it kept in
+  memory when the session ends.
+- No address is among the arguments of a command the push tool starts.
+  Git hands it on all the same: to its own helper for an address that
+  begins with https, and to a hook that runs before a push. An address
+  with a password in it can be read by other users of the machine while
+  those run. The settings are handed over in a way that git's notes for
+  version 2.31 name as new there; with an older git the push fails and
+  says so. Only 2.53 was tried.
 - Git is told to push no repository that this one holds inside it. A
   project that keeps work in such a repository backs it up itself.
 - Where the locale cannot encode the name of a branch, git cannot be
@@ -537,9 +567,8 @@ What is checked, and how far to trust it.
   against git's own rule for names; that check does not depend on the
   locale.
 - The remote is asked where its branch is at each address a push goes
-  to, by that address. Settings that git keeps under the remote's name,
-  other than its addresses, do not apply to that question, so an address
-  that answers a push may not answer it.
+  to, one address at a time, and not at all when a push there would be
+  refused for where it goes.
 - Writers of the status page are kept apart by a file lock where the
   system has one: a pass does not write the page while another commits
   it for the remote. Elsewhere the page that is committed can be the one

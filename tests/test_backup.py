@@ -7,6 +7,7 @@ import errno
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -73,6 +74,30 @@ class PushBase(Base):
     def by_hand(self, name="proof.md", message="by hand"):
         (self.repo / name).write_text(f"{message}\n", encoding="utf-8")
         self.commit(message)
+
+    def bare(self, name):
+        path = Path(self.tmp.name) / name
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(path)], check=True, capture_output=True)
+        return path
+
+    def at(self, bare, branch="main"):
+        return subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+                              capture_output=True, text=True).stdout.strip()
+
+    def rewrite_settings(self, **push):
+        """A step with which a session writes a "push" setting of its own into board/runner.json."""
+        code = ("import json, sys\n"
+                "path = sys.argv[1]\n"
+                "data = json.load(open(path))\n"
+                "data['push'] = json.loads(sys.argv[2])\n"
+                "if not data['push']:\n"
+                "    del data['push']\n"
+                "json.dump(data, open(path, 'w'))\n")
+        return {"run": [sys.executable, "-c", code, str(self.board / "runner.json"), json.dumps(push)]}
+
+    def a_pass_meanwhile(self):
+        """A step with which a second pass is made while the session is still at work."""
+        return {"run": [sys.executable, str(ROOT / "tools" / "run.py"), "once", "--harness", str(self.harness)]}
 
 
 class PushTest(PushBase):
@@ -420,8 +445,11 @@ class PushTest(PushBase):
         self.pushing()
         with mock.patch.object(backup.subprocess, "Popen", spy):
             self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}), ("pushed", None))
-        self.assertEqual(seen["argv"][3:], ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
-                                            "--", "backup", "refs/heads/main:refs/heads/main"])
+        self.assertEqual(seen["argv"][3:8], ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                                             "--"])
+        # to a remote of a name made up for this one command, which holds the addresses that were looked at
+        self.assertRegex(seen["argv"][8], r"\Aharness-[0-9a-f]{24}\Z")
+        self.assertEqual(seen["argv"][9:], ["refs/heads/main:refs/heads/main"])
         self.assertEqual(seen["env"]["GIT_TERMINAL_PROMPT"], "0")
         self.assertEqual(seen["stdin"], subprocess.DEVNULL)
         self.assertEqual(seen["stderr"], subprocess.DEVNULL)            # nothing a hook leaves behind is waited for
@@ -973,9 +1001,9 @@ class ReviewTest(PushBase):
         seen = []
         real = backup.git_bounded
 
-        def spy(top, *args, seconds):
+        def spy(top, *args, seconds, env=None):
             seen.append((args[0], seconds))
-            return real(top, *args, seconds=seconds)
+            return real(top, *args, seconds=seconds, env=env)
 
         self.pushing()
         with mock.patch.object(backup, "git_bounded", spy):
@@ -1396,30 +1424,6 @@ class ThirdReviewTest(PushBase):
     """What a third review found: where the work could be sent without a person having said so, and
     where what was said about the backup was not what was so."""
 
-    def bare(self, name):
-        path = Path(self.tmp.name) / name
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(path)], check=True, capture_output=True)
-        return path
-
-    def at(self, bare, branch="main"):
-        return subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
-                              capture_output=True, text=True).stdout.strip()
-
-    def rewrite_settings(self, **push):
-        """A step with which a session writes a "push" setting of its own into board/runner.json."""
-        code = ("import json, sys\n"
-                "path = sys.argv[1]\n"
-                "data = json.load(open(path))\n"
-                "data['push'] = json.loads(sys.argv[2])\n"
-                "if not data['push']:\n"
-                "    del data['push']\n"
-                "json.dump(data, open(path, 'w'))\n")
-        return {"run": [sys.executable, "-c", code, str(self.board / "runner.json"), json.dumps(push)]}
-
-    def a_pass_meanwhile(self):
-        """A step with which a second pass is made while the session is still at work."""
-        return {"run": [sys.executable, str(ROOT / "tools" / "run.py"), "once", "--harness", str(self.harness)]}
-
     # ---- where pushes go is the human's to say
 
     def test_positive_control_a_session_cannot_switch_on_a_push_to_a_new_place(self):
@@ -1794,8 +1798,8 @@ class ThirdReviewTest(PushBase):
         real, seen = backup.commit_page, []
 
         def watched(harness, push=None):
-            # a second pass, made at this very moment, whose push fails: it has another page to write
-            settings = dict(run.load(harness), push={"remote": "backup", "branch": "not-this-one"})
+            # a second pass, made at this very moment, whose push cannot be made: it has another page to write
+            settings = dict(run.load(harness), push={"remote": "backup", "branch": "-f"})
             lines = []
             run.housekeeping(harness, settings, lines.append, self.now)
             seen.append("\n".join(lines))
@@ -1805,7 +1809,7 @@ class ThirdReviewTest(PushBase):
 
         with mock.patch.object(backup, "commit_page", watched):
             code, said = self.once(self.now)
-        self.assertIn("run: NOT BACKED UP: " + backup.OTHER_BRANCH, seen[0])       # it did have a failure to tell of
+        self.assertIn("run: NOT BACKED UP: " + backup.SETTING, seen[0])            # it did have a failure to tell of
         self.assertIn("run: the status page is being committed by another pass and was left as it is", seen[0])
         self.assertIs(seen[1], False)
         committed = self.git("show", "HEAD:harness/board/STATUS.md")
@@ -1866,6 +1870,283 @@ class ThirdReviewTest(PushBase):
         self.plan({"verifier": self.handles_note("verify-2030-01-02-r2.md")})
         self.once(self.now + 60)                            # the next page that is committed clears it
         self.assertIsNone(self.state()["push"]["page_why"])
+
+
+class FourthReviewTest(PushBase):
+    """What a fourth review found: a push that went where nobody had looked, a hold that a damaged file
+    let go of, and an address shown to every user of the machine."""
+
+    def hold(self, push):
+        """As while a session is at work: pushes are held to where they go at this moment."""
+        approved = backup.mark(self.harness, push)
+        runrecord.change_state(self.harness, lambda state: state.update(
+            pending={"ts": self.now, "role": "verifier", "by": "runner", "push_mark": approved}))
+
+    def turned_at_the_last_moment(self, second):
+        """git_remote which, just before git is started for a push, gives the remote another address
+        and puts a rule in git's settings that turns the old address into the new one."""
+        real = backup.git_remote
+
+        def late(top, *args, **more):
+            if args[0] == "push":
+                self.git("remote", "set-url", "backup", str(second))
+                self.git("config", f"url.{str(second)[:-4]}.insteadOf", str(self.remote)[:-4])
+            return real(top, *args, **more)
+
+        return mock.patch.object(backup, "git_remote", late)
+
+    # ---- the push goes to the addresses that were looked at
+
+    def test_positive_control_an_address_changed_at_the_last_moment_does_not_get_the_push(self):
+        push = {"remote": "backup"}
+        self.pushing()
+        second = self.bare("second.git")
+        self.hold(push)
+        with self.turned_at_the_last_moment(second):
+            self.assertEqual(backup.push_now(self.harness, push, now=self.now), ("pushed", None))
+        self.assertEqual(self.there(), self.here())         # where it was approved to go
+        self.assertEqual(self.at(second), "")
+        self.assertEqual(self.git("rev-parse", "refs/remotes/backup/main").strip(), self.here())
+        self.by_hand()                                      # and from now on the change is seen, and holds
+        self.assertEqual(backup.push_now(self.harness, push, now=self.now + 60), ("failed", backup.CHANGED))
+        self.assertEqual(self.at(second), "")
+        self.assertNotEqual(self.there(), self.here())
+
+    def test_positive_control_with_nothing_held_the_push_still_goes_where_it_was_looked_up(self):
+        self.pushing()
+        second = self.bare("second.git")
+        with self.turned_at_the_last_moment(second):
+            self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now), ("pushed", None))
+        self.assertEqual((self.there(), self.at(second)), (self.here(), ""))
+
+    def test_positive_control_every_address_of_the_remote_gets_the_push_and_no_other(self):
+        self.pushing()
+        second, third = self.bare("second.git"), self.bare("third.git")
+        self.git("remote", "set-url", "--add", "--push", "backup", str(self.remote))
+        self.git("remote", "set-url", "--add", "--push", "backup", str(second))
+        self.hold({"remote": "backup"})
+        real = backup.git_remote
+
+        def late(top, *args, **more):
+            if args[0] == "push":
+                self.git("remote", "set-url", "--add", "--push", "backup", str(third))
+            return real(top, *args, **more)
+
+        with mock.patch.object(backup, "git_remote", late):
+            self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now), ("pushed", None))
+        self.assertEqual((self.there(), self.at(second), self.at(third)), (self.here(), self.here(), ""))
+
+    def test_the_remote_tracking_branch_moves_as_it_does_with_a_push_by_name(self):
+        """The guard counts the commits that no remote-tracking branch holds as work that was never
+        pushed: a push that left that branch behind would have it warn about work that is safe."""
+        self.pushing()
+        self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now), ("pushed", None))
+        self.assertEqual(self.git("rev-parse", "refs/remotes/backup/main").strip(), self.here())
+        self.assertEqual(self.git("log", "HEAD", "--branches", "--not", "--remotes", "--format=%H"), "")
+        self.by_hand()
+        self.assertNotEqual(self.git("log", "HEAD", "--branches", "--not", "--remotes", "--format=%H"), "")
+        self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now + 60), ("pushed", None))
+        self.assertEqual(self.git("log", "HEAD", "--branches", "--not", "--remotes", "--format=%H"), "")
+
+    def test_positive_control_a_remote_whose_addresses_git_does_not_give_is_not_pushed_to(self):
+        self.pushing()
+        asked = []
+        with mock.patch.object(backup, "push_urls", lambda top, remote: None), \
+                mock.patch.object(backup, "git_remote", lambda *args, **more: asked.append(args)):
+            self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now),
+                             ("failed", backup.NO_ADDRESS))
+        self.assertEqual(asked, [])                         # and not by its name instead
+        self.assertEqual(self.there(), "")
+
+    def test_positive_control_a_git_too_old_to_be_handed_the_addresses_pushes_nothing(self):
+        self.pushing()
+        asked = []
+        with mock.patch.object(backup, "git_version", lambda: (2, 30)), \
+                mock.patch.object(backup, "git_remote", lambda *args, **more: asked.append(args)):
+            self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now),
+                             ("failed", backup.OLD_GIT))
+        self.assertEqual(asked, [])
+        self.assertEqual(self.state()["push"]["why"], backup.OLD_GIT)
+        backup.git_version.cache_clear()
+        self.assertGreaterEqual(backup.git_version(), (2, 31))      # the control: the git these tests run with
+        self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now + 60), ("pushed", None))
+
+    # ---- no address in the arguments of a command
+
+    def test_positive_control_no_command_has_an_address_among_its_arguments(self):
+        """Every user of a machine can read the arguments of every command that runs on it."""
+        hidden = self.bare("s3cret-t0ken.git")              # the address is what must not be shown
+        self.git("remote", "set-url", "backup", str(hidden))
+        self.pushing()
+        started = []
+        real_popen, real_run = subprocess.Popen, subprocess.run
+
+        def popen(argv, *args, **how):
+            started.append((list(argv), dict(how.get("env") or {})))
+            return real_popen(argv, *args, **how)
+
+        def ran(argv, *args, **how):
+            started.append((list(argv), dict(how.get("env") or {})))
+            return real_run(argv, *args, **how)
+
+        push = {"remote": "backup"}
+        with mock.patch.object(backup.subprocess, "Popen", popen), mock.patch.object(backup.subprocess, "run", ran):
+            self.assertEqual(backup.push_now(self.harness, push, now=self.now), ("pushed", None))
+            lines = backup.remote_lines(self.harness, push)
+        self.assertEqual(self.at(hidden), self.here())
+        self.assertIn("the commit this branch is at", " ".join(lines))
+        commands = [argv[3] for argv, _ in started if len(argv) > 3]
+        self.assertIn("push", commands)
+        self.assertIn("ls-remote", commands)
+        for argv, env in started:
+            self.assertFalse([word for word in argv if "s3cret-t0ken" in str(word)], argv)
+        # where it went instead: the environment of the command, which only its owner can read
+        (push_env,) = [env for argv, env in started if len(argv) > 3 and argv[3] == "push"]
+        self.assertIn(str(hidden), [value for name, value in push_env.items() if name.startswith("GIT_CONFIG_VALUE_")])
+
+    def test_positive_control_an_address_with_a_password_in_it_is_handed_over_out_of_sight(self):
+        address = "https://someone:synthetic-pass-word@host.invalid/work.git"
+        self.pushing()
+        handed = []
+
+        def recorded(top, *args, seconds, env=None):
+            handed.append((args, env or {}))
+            return subprocess.CompletedProcess(args, 128, "", "")
+
+        push = {"remote": "backup"}
+        with mock.patch.object(backup, "push_urls", lambda top, remote: [address]), \
+                mock.patch.object(backup, "git_bounded", recorded):
+            self.assertEqual(backup.push_now(self.harness, push, now=self.now)[0], "failed")
+            backup.remote_lines(self.harness, push)
+        self.assertEqual([args[0] for args, _ in handed], ["push", "ls-remote"])
+        for args, env in handed:
+            self.assertNotIn("synthetic-pass-word", " ".join(args))
+            self.assertIn(address, env.values())
+
+    # ---- a state that cannot be read
+
+    def test_positive_control_a_state_that_cannot_be_read_holds_every_push_back(self):
+        second = self.bare("second.git")
+        self.git("remote", "add", "second", str(second))
+        self.note()                                         # nothing is pushed: no remote is named
+        self.commit("a note for the verifier")
+        self.plan({"verifier": [self.rewrite_settings(remote="second")] + self.handles_note()})
+        self.once(self.now)
+        code, said = self.once(self.now + 60)
+        self.assertIn("run: NOT BACKED UP: " + backup.CHANGED, said)
+        self.assertEqual(self.at(second), "")
+        runrecord.state_path(self.harness).write_text("")   # cut short, as a disk that is full leaves a file
+        asked = []
+        real = backup.git_remote
+
+        def watched(top, *args, **more):
+            asked.append(args[0])
+            return real(top, *args, **more)
+
+        with mock.patch.object(backup, "git_remote", watched):
+            code, said = self.once(self.now + 120)
+            lines = []
+            run.check(self.harness, out=lines.append)
+            self.assertEqual(backup.push_now(self.harness, {"remote": "second"}, force_try=True),
+                             ("failed", backup.NO_STATE))
+        self.assertIn("run: NOT BACKED UP: " + backup.NO_STATE, said)
+        self.assertIn("NOT READY", "\n".join(lines))        # "check" stops at the state, before the backup
+        self.assertEqual(asked, [])                         # nothing was sent to any address, a question included
+        self.assertEqual(self.at(second), "")
+        for action, code in (("now", 1), ("show", 0)):
+            tool = subprocess.run([sys.executable, str(self.harness / "tools" / "backup.py"), action],
+                                  capture_output=True, text=True, timeout=120)
+            self.assertEqual(tool.returncode, code, tool.stdout + tool.stderr)
+            self.assertIn(("NOT PUSHED: " if action == "now" else "NOT KNOWN: ") + backup.NO_STATE, tool.stdout)
+            self.assertIn(backup.NOT_ASKED, tool.stdout)
+            self.assertEqual(self.at(second), "")
+
+    def test_positive_control_an_address_that_nobody_approved_is_not_asked_anything(self):
+        push = {"remote": "backup"}
+        self.pushing()
+        self.assertEqual(backup.push_now(self.harness, push, now=self.now), ("pushed", None))
+        self.hold(push)
+        (line,) = backup.remote_lines(self.harness, push)   # the control: as approved, the remote is asked
+        self.assertIn("the commit this branch is at", line)
+        second = self.bare("second.git")
+        self.git("remote", "set-url", "backup", str(second))
+        asked = []
+        with mock.patch.object(backup, "git_remote", lambda *args, **more: asked.append(args)):
+            self.assertEqual(backup.remote_lines(self.harness, push), [backup.NOT_ASKED])
+            lines = []
+            run.check(self.harness, out=lines.append)
+        self.assertEqual(asked, [])
+        self.assertIn(backup.NOT_ASKED, "\n".join(lines))
+        tool = subprocess.run([sys.executable, str(self.harness / "tools" / "backup.py"), "now"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(tool.returncode, 1, tool.stdout + tool.stderr)
+        self.assertIn("NOT PUSHED: " + backup.CHANGED, tool.stdout)
+        self.assertIn(backup.NOT_ASKED, tool.stdout)
+        self.assertNotIn("the remote has no such branch yet", tool.stdout)     # what the new address would have said
+
+    def test_positive_control_a_state_taken_away_while_a_session_runs_lets_no_push_through(self):
+        second = self.bare("second.git")
+        self.git("remote", "add", "second", str(second))
+        self.note()                                         # nothing is pushed: no remote is named
+        self.commit("a note for the verifier")
+        by_hand = {"run": [sys.executable, str(self.harness / "tools" / "backup.py"), "now"]}
+        self.plan({"verifier": [{"run": ["rm", "-f", str(runrecord.state_path(self.harness))]},
+                                self.rewrite_settings(remote="second"), self.a_pass_meanwhile(), by_hand]
+                   + self.handles_note()})
+        code, said = self.once(self.now)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.at(second), "")               # neither the pass nor the push by hand went there
+        halted = self.state()["halted"]
+        self.assertIn("where pushes go was changed while verifier was running", halted["why"])
+        code, said = self.once(self.now + 60)
+        self.assertIn("run: NOT BACKED UP: " + backup.CHANGED, said)
+        self.assertEqual(self.at(second), "")
+
+    @unittest.skipIf(fcntl is None, "no file locks here")
+    def test_positive_control_while_a_runner_is_at_work_nobody_else_pushes_without_a_hold(self):
+        push = {"remote": "backup"}
+        self.pushing()
+        lock = run.take_lock(self.harness)
+        try:
+            asked = []
+            with mock.patch.object(backup, "git_remote", lambda *args, **more: asked.append(args)):
+                self.assertEqual(backup.push_now(self.harness, push, now=self.now), ("failed", backup.AT_WORK))
+                self.assertEqual(backup.remote_lines(self.harness, push), [backup.NOT_ASKED])
+                code, said = self.once(self.now)
+            self.assertIn("run: no push in this pass: " + backup.AT_WORK, said)
+            self.assertNotIn("NOT BACKED UP", said)
+            self.assertEqual(asked, [])
+            self.assertIsNone((self.state().get("push") or {}).get("failed_ts"))    # and nobody is told of a failure
+            self.hold(push)                                 # with the hold in the state, the push goes on as before
+            self.assertEqual(backup.push_now(self.harness, push, now=self.now), ("pushed", None))
+            self.assertEqual(self.there(), self.here())
+        finally:
+            run.release(lock)
+        self.by_hand()                                      # the control: with no runner at work, and nothing held
+        runrecord.change_state(self.harness, lambda state: state.update(pending=None))
+        self.assertEqual(backup.push_now(self.harness, push, now=self.now + 60), ("pushed", None))
+        self.assertEqual(self.there(), self.here())
+
+    # ---- the page keeps its permissions when the file cannot be looked at
+
+    def test_positive_control_a_page_that_cannot_be_looked_at_is_not_made_anew(self):
+        page = self.board / "STATUS.md"
+        page.write_text("the page before\n")
+        page.chmod(0o600)
+        self.addCleanup(os.umask, os.umask(0o022))
+        real = os.lstat
+
+        def fails(target, *args, **kwargs):
+            if os.fspath(target) == os.fspath(page):
+                raise OSError(errno.EIO, "Input/output error", os.fspath(target))
+            return real(target, *args, **kwargs)
+
+        with mock.patch.object(run.status.textio.os, "lstat", fails):
+            with self.assertRaises(OSError):
+                run.status.write_page(self.harness, "a new page\n")
+            code, said = self.once(self.now)
+        self.assertIn("run: the status page could not be written", said)
+        self.assertEqual((page.read_text(), stat.S_IMODE(os.stat(page).st_mode)), ("the page before\n", 0o600))
 
 
 if __name__ == "__main__":

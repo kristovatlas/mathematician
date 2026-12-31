@@ -411,7 +411,13 @@ is switched off.
   while the session ran stops the runner, whoever made it. From then on
   nothing is pushed, and you are told that the backup fails, until you
   have looked and run `run.py resume`. A push to the place you set goes
-  on as before, during a session and while the runner is stopped.
+  on as before, during a session and while the runner is stopped. The
+  push goes to the addresses that were compared: git is handed those,
+  and is not asked for them a second time. If the runner's state cannot
+  be read, nothing is pushed and no remote is asked anything, by a pass
+  or by `backup.py now`, until you have put that right, because the
+  state is where the fingerprint is kept. While a runner is at work,
+  nobody else pushes unless its state names what pushes are held to.
 - **Two minutes a push.** A push made by a pass is ended after two minutes and
   reported. The first push of a large repository is better made by hand:
   `python3 ./tools/backup.py now` gives it half an hour.
@@ -429,7 +435,13 @@ is switched off.
   can hold a password. You see one of a few fixed sentences.
   `python3 ./tools/backup.py now` tries at once and asks the remote
   where its branch is, also when the push fails. It asks at every
-  address that a push goes to, and names none of them. Run it once the way
+  address that a push goes to, and names none of them; an address that
+  is not the one pushes are held to is not asked. No address is put
+  among the arguments of a command the tool starts, where every user of
+  the machine could read it. That takes git 2.31 or later; with an older
+  git the push fails and says so. Git itself still hands the address to
+  the programs it starts, so keep a password in a credential helper and
+  not in an address. Run it once the way
   the timer will run the runner, as that user and with that `PATH`: a
   push that works in your terminal can fail there for want of the
   program that holds your login.
