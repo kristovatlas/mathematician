@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -510,6 +511,32 @@ class HiddenTest(Project):
             done = self.check("--role", "verifier")
             self.assertEqual(done.returncode, 1, done.stdout)
             self.assertIn("board/GOAL.md: it cannot be read", done.stdout)
+            # and that is no finding among others: the check has not seen everything, and says so
+            self.assertIn("NOT CHECKED: 1 file cannot be read, so what is in it cannot be checked: "
+                          "harness/board/GOAL.md", done.stdout)
+
+    def test_positive_control_no_session_begins_on_a_file_that_cannot_be_read(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read everything")
+        closed = self.path("board/checks/closed.md")
+        closed.write_text("what is in here?\n")
+        closed.chmod(0)
+        record = self.path("board/metrics/session-verifier.json")
+        done = self.check("--role", "verifier", "--begin")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("NOT CHECKED: 1 file cannot be read, so what is in it cannot be checked: "
+                      "harness/board/checks/closed.md", done.stdout)
+        self.assertFalse(record.exists())                   # nothing to hold the session against was written
+        closed.chmod(0o600)
+        closed.unlink()
+        # a record that a tool keeps on this machine is nobody's work: one that cannot be read stops nothing
+        local = self.path("board/metrics/guard.jsonl")
+        local.write_text("{}\n")
+        local.chmod(0)
+        self.addCleanup(local.chmod, 0o600)
+        done = self.check("--role", "verifier", "--begin")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(record.exists())
 
     def test_positive_control_staged_and_then_put_back_is_still_seen(self):
         direction = self.path("board/DIRECTION.md")
@@ -652,6 +679,27 @@ class HistoryTest(Project):
         done = self.since()
         self.assertEqual(done.returncode, 1)
         self.assertIn(f"outside the lane of 'lead' in commit {sha[:12]}: harness/board/DIRECTION.md", done.stdout)
+
+    def test_positive_control_a_commit_with_no_parent_is_held_against_its_role_too(self):
+        """A history that another was merged into holds a commit with no parent. All that is in it is
+        its own, and it is compared with a tree that holds nothing."""
+        other = Path(self.tmp.name) / "other"
+        (other / "harness" / "roles").mkdir(parents=True)
+        (other / "harness" / "roles" / "one-more.md").write_text("a role that nobody installed\n")
+        for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@example.invalid"],
+                     ["config", "user.name", "t"], ["add", "-A"],
+                     ["commit", "-q", "-m", "from elsewhere\n\nRole: lead"]):
+            subprocess.run(["git", "-C", str(other), *args], check=True, capture_output=True)
+        root = subprocess.run(["git", "-C", str(other), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
+        self.git("fetch", "-q", str(other), "main")
+        self.git("merge", "-q", "--allow-unrelated-histories", "-m", "brought in\n\nRole: lead", "FETCH_HEAD")
+        self.assertEqual(self.git("rev-list", "--parents", "-n", "1", root).split(), [root])    # it has no parent
+        done = self.since()
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"outside the lane of 'lead' in commit {root[:12]}: harness/roles/one-more.md", done.stdout)
+        self.assertIn("2 commits, 1 changes outside a lane", done.stdout)
 
     def test_each_commit_is_held_against_its_own_role(self):
         self.path("board/DIRECTION.md").write_text("the review's\n")
@@ -1007,6 +1055,91 @@ class HistoryTest(Project):
         done = self.since()
         self.assertEqual(done.returncode, 1)
         self.assertIn("may only grow", done.stdout)
+
+
+class GitFailsTest(Project):
+    """A git that fails has not answered. Each of these was read as an answer once."""
+
+    class Answers:
+        """Stands in for git: hands out the answers it was given, in order, and the last one from then on."""
+
+        def __init__(self, *answers):
+            self.answers, self.asked = list(answers), []
+
+        def raw(self, *args):
+            self.asked.append(args)
+            status, printed, said = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+            return subprocess.CompletedProcess(args, status, printed, said)
+
+    def here(self):
+        _, top, prefix = check_writes.locate(str(self.harness))
+        return check_writes.Git(top), prefix
+
+    def failing(self, command):
+        """Git.raw with exit status 128 for every call of one git command."""
+        real = check_writes.Git.raw
+
+        def raw(git, *args):
+            if command in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: unable to read the object store\n")
+            return real(git, *args)
+
+        return mock.patch.object(check_writes.Git, "raw", raw)
+
+    def test_positive_control_only_a_branch_that_does_not_exist_yet_reads_as_no_commit(self):
+        named = (0, b"refs/heads/main\n", b"")
+        no_commit = (1, b"", b"")
+        self.assertIsNone(check_writes.commit_at(self.Answers(no_commit, named, no_commit)))
+        for answers in ([(128, b"", b"fatal: bad object HEAD\n")],                 # git could not read HEAD
+                        [no_commit, (1, b"", b"")],                                 # on no branch, and no commit
+                        [no_commit, (128, b"", b"fatal: ref HEAD is not a symbolic ref\n")],
+                        [no_commit, named, (128, b"", b"fatal: unable to read the object store\n")],
+                        [no_commit, named, (1, b"", b"error: cannot lock ref\n")],
+                        [no_commit, named, (0, b"0123456789abcdef\n", b"")]):       # the branch names what is no commit
+            with self.subTest(answers=answers):
+                with self.assertRaises(check_writes.CannotCheck):
+                    check_writes.commit_at(self.Answers(*answers))
+        git, _ = self.here()                                # and with git itself: a commit, and none yet
+        self.assertEqual(check_writes.commit_at(git), self.git("rev-parse", "HEAD").strip())
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        subprocess.run(["git", "-C", str(empty), "init", "-q", "-b", "main"], check=True, capture_output=True)
+        self.assertIsNone(check_writes.commit_at(check_writes.Git(empty)))
+
+    def test_positive_control_a_git_that_does_not_say_how_it_keeps_modes_is_not_taken_at_a_guess(self):
+        git, prefix = self.here()
+        lines = []
+        check_writes.check_tree(git, "lead", self.harness, prefix, lines.append)       # the control: it can be made
+        self.assertTrue(lines)
+        with self.failing("config"), self.assertRaises(check_writes.CannotCheck) as raised:
+            check_writes.check_tree(git, "lead", self.harness, prefix, [].append)
+        self.assertIn("whether it records which files may be run", str(raised.exception))
+
+    def test_positive_control_a_table_git_cannot_show_is_not_read_from_the_disk_instead(self):
+        """The table on disk is a file a session can write. With none in the commit it is the one to go
+        by; with one in the commit that git fails to show, nothing is."""
+        git, prefix = self.here()
+        self.assertIsInstance(check_writes.table_at(git, prefix, "HEAD"), dict)
+        self.assertIsNone(check_writes.table_at(git, "no-harness-here/", "HEAD"))      # none in the commit: no error
+        with self.failing("show"):
+            with self.assertRaises(check_writes.CannotCheck) as raised:
+                check_writes.table_at(git, prefix, "HEAD")
+            self.assertIn("could not show roles/permissions.json", str(raised.exception))
+            with self.assertRaises(check_writes.CannotCheck):
+                check_writes.check_tree(git, "lead", self.harness, prefix, [].append)
+
+    def test_positive_control_a_file_git_cannot_show_is_not_held_against_nothing(self):
+        """A log keeps its lines. Held against an empty file, a log that lost lines would pass."""
+        log = self.path("board/bets/b1/log.md")
+        log.write_text("# Log\n\n## two\nDid: y\n")       # the entry that was there is gone
+        self.commit("a session", "lead")
+        git, prefix = self.here()
+        lines = []
+        self.assertEqual(check_writes.check_history(git, self.base, prefix, lines.append), 1, lines)   # the control
+        self.assertTrue(any("log.md" in line for line in lines), lines)
+        with self.failing("cat-file"), self.assertRaises(check_writes.CannotCheck) as raised:
+            check_writes.check_history(git, self.base, prefix, [].append)
+        self.assertIn("git could not show", str(raised.exception))
 
 
 class TopLevelTest(Project):

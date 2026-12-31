@@ -147,9 +147,12 @@ It reports and does not prevent. See the limits below.
 ## Budget
 
 A bet's budget is a number of lead sessions, because sessions can be
-counted from the log and tokens cannot yet be measured. The direction file
-holds a split between the main bet, small bets, verification, and scouts
-and upkeep. Almost all spend is the lead, so the savings are in running
+counted from the log. The runner adds a second budget, for the project
+as a whole and for single roles: sessions and minutes in any 24 hours,
+both of which it measures itself. It also records the tokens each tool
+reports, but the tools count differently, so a cap on tokens is rough.
+The direction file holds a split between the main bet, small bets,
+verification, and scouts and upkeep. Almost all spend is the lead, so the savings are in running
 one lead and not many, and in closing bets on time. The periodic roles are
 small.
 
@@ -204,15 +207,65 @@ come back here as general rules, with every detail of the project removed.
 Proposed changes are written in the project first and reviewed by the human
 before anything is sent here.
 
+## The runner
+
+`run.py once` is one pass, called by a timer. It is not a process that
+stays up: everything it knows between passes is in files, so a pass that
+is cut short loses nothing and the next one carries on.
+
+**One session at a time.** Two sessions in one working tree cannot be told
+apart by the lane check, and a machine that runs a dozen agents at once is
+soon out of memory. One lock for the project removes both. It also fits
+the rules on a bet: a lead session, then its drift check, then the next
+lead session.
+
+**Checks before work.** Of the roles that are due, those that check go
+first and the lead goes last. The periodic roles are due rarely, so the
+lead still gets most of the time.
+
+**A launcher is a list of words, not code.** Adding a tool or a model is a
+line in a settings file. The prompt is the shared rules, the role's file
+and the reasons the queue gave, in that order, and goes in on standard
+input. The runner knows nothing else about any tool.
+
+**What it enforces, as against reports.** It passes the elected model
+to the tool, where the launcher has a place for it, so the election no
+longer rests on the role's word. It makes the record of how
+the files stood before the session and keeps its own copy, so a role
+cannot make that record late. It does not start the lead on a closed bet,
+because a closed bet is not in the queue. It ends a session at its time
+limit. It stops altogether when a session changes a prompt, a tool or a
+settings file. It knows which role was running, so a commit that names
+another role is reported. It gives a session no more minutes than the
+day has left. It tells the lead which one bet a session is for, from a
+line the direction review writes, so where the lead's time goes no longer
+rests on the lead reading prose.
+
+**It keeps hold of what it starts.** The worst thing a runner can do is
+start a second session while the first is still at work, or forget a run
+that happened. So the session is ended before the lock is given up,
+whatever went wrong in between. A run is marked as unfinished before it
+starts and the mark comes off only when everything about it has been
+written down; a pass that meets the mark stops. And a record that cannot
+be read is treated as holding a stop, not as empty.
+
+**It must not loop.** A session can fail, be cut off or decline its task
+in ways no script can list in advance. So the runner does not try to
+understand the failure. It asks one question a script can answer: is the
+role still due, and did the session commit anything? If it is and it did
+not, the run got nowhere; the role waits longer each time and is then
+held back for a day while the human is told. A daily allowance bounds
+whatever that rule misses.
+
+**It does not judge.** Whether a session's work was any good is still the
+drift check's question and the verifier's.
+
 ## What comes next
 
-1. **A runner.** A small scheduler that reads `status.py queue`, starts
-   each due role through an adapter for whichever agent command-line tool
-   is in use, refuses to start the lead unless `bets.py check` says OPEN,
-   runs `check_writes.py` from outside the role's session, and records
-   each run. This is the step that turns the reports below into
-   prevention.
-2. **A budget meter** that reads token use from the adapters.
+1. **A long run.** The runner has had two real sessions. Weeks of use will
+   show what its rules miss.
+2. **Persistent sessions,** for a role that is better kept in one long
+   context. The runner starts every session fresh.
 3. **A weekly evaluation** driven by the recorded metrics.
 
 ## Known limits
@@ -224,8 +277,10 @@ What is checked, and how far to trust it.
 - A lead that does not run `bets.py check`, or runs it and works anyway,
   is not stopped. The drift check, the status page and the lane check are
   how it would be found.
-- A role checks for itself that it is the model that was chosen. Nothing
-  outside the role does.
+- A role started by hand checks for itself that it is the model that
+  was chosen. The runner passes the elected model to the tool if the
+  launcher holds `{model}`; whether the tool then uses it is the tool's
+  business.
 - The checks run from files inside the project, which a role with a shell
   can change. The lane check reports such a change, but a changed checker
   cannot be trusted to report itself. `install.py --verify`, run from a
@@ -291,6 +346,131 @@ What is checked, and how far to trust it.
   status page shows every sign-off so that one the human did not give
   would be seen.
 
+**The runner**
+
+- It has started two real sessions, one with each of two tools, in a
+  throwaway project. The rest of what it does was tested against a
+  stand-in program.
+- A session can do whatever the launcher's options allow its tool to do.
+  The runner checks afterwards; it confines nothing.
+- Run from the installed copy, the runner is one of the files a role
+  could change. A session that changes it stops the runner, but that stop
+  is recorded by the copy that was already running, and the next pass
+  runs the changed file. Run from a checkout outside the project, it
+  compares the install with the checkout before every pass.
+- Its own records under `board/metrics/` are ordinary files that a role
+  with a shell could change, the record of a stop among them. A record
+  that is damaged stops the runner. So does the removal of those records
+  during a session, which a command that clears untracked files brings
+  about: the runner finds its own mark gone when the session ends, stops,
+  and says that stops, holds and the day's counts may be gone with it.
+  The record of runs is also compared with how it stood when the session
+  began, by size and by a fingerprint of what it held: removed, cut short
+  or changed, the runner stops. Removed or changed between sessions, the
+  records are not missed, and neither is a state changed during a session
+  into something that still reads well and keeps the mark. A stop or a
+  hold written into the state by hand in a form the runner does not write
+  is not read as one.
+- The day's allowance is counted from the record of runs, read back from
+  its end until it holds 24 hours and one hour more. Runs are written
+  when they end, so the first run found that ended before that hour ends
+  the reading. A clock set back by more than an hour during a day can
+  therefore leave earlier runs of that day uncounted.
+- A lane check that could not be finished stops the runner. No session
+  is started when how the files stand could not be recorded first, or
+  when git does not name the commit and the branch the session would
+  begin at. What "could not be finished" covers is the errors the check
+  knows of: a directory or a file that cannot be read, and git failing.
+  A file that cannot be read is not a finding among others: nobody can
+  tell what is in it, before a session or after. For git, a test lets
+  each call that a pass makes through the check fail once, with exit
+  status 128, in one scenario, and holds that the session then was not
+  started, or the runner stopped, or what the session did was reported
+  all the same. A call that only another scenario makes was not tried,
+  and neither was a git that ends with status 0 and a wrong answer.
+- The guard and the status page still read a git that fails as "nothing
+  there": they report, and hold nothing back.
+- The runner starts nothing while git does not ignore its records and
+  the two files that every session leaves: what it was told and what it
+  printed. A pass asks git about the record of runs, the runner's state
+  and two names that stand for those two files; with the lock held, and
+  before either file is written, it asks again about the two by their
+  real names. A rule of the project that takes some other record of the
+  tools out of the ignored files is not noticed.
+- The install does not write the harness's own `board/metrics/.gitignore`
+  again when it holds lines that no install wrote. It knows what an
+  install wrote from the record of the install, so a file that an
+  install made before that record named it, and that was changed since,
+  is taken for the project's own.
+- With messages set to carry no detail, the runner's own messages hold
+  the names of roles, counts and times. A launcher's name is text of the
+  project and is sent only with detail.
+- `run.py start` starts a role whether or not it is due, with two
+  exceptions: the lead is started only while a bet is open, and from a
+  checkout the install is compared with the checkout first, as before a
+  pass.
+- The lock is on two things: the lock file, and the board's directory.
+  The file is not in git, so it can be removed under a runner that holds
+  it; the directory stays. The one case left is a runner that died while
+  its session ran in a tree where the lock file was removed as well:
+  nothing then names that session, and after the unfinished mark is
+  cleared with `resume` a second one can start beside it.
+- Between starting a session and noting it in the lock file there are a
+  few milliseconds. A runner that dies in them leaves a session that
+  `stop --now` cannot find.
+- The process ids in the lock file are believed only for the start of the
+  machine they were written in. Within one, a number that was given to
+  another program in the meantime would be taken for the session.
+- Bytecode left beside the installed tools is not run: the tools read
+  their own source. The lane check still reports such a file.
+- A run's line in the record is bounded. Of a session that changed more
+  than fifty of the harness's files, or a tool that reports more than
+  fifty figures about its use, the first fifty are kept.
+- After the clock is set back, runs dated later than now are left out of
+  the day's count until the clock has caught up.
+- `run.py check` does not ask the guard, so it can name a role that a
+  pass would hold back for an alert about the machine.
+- One line of the record of runs that cannot be read is enough to stop
+  everything until a person repairs it. That is on purpose, and it means
+  a write cut off at the wrong moment needs a person.
+- A run started by hand is outside the day's allowance. Its minutes are
+  counted afterwards.
+- A session that is ended at its time limit gets twenty seconds to finish,
+  it and everything it started,
+  before it is ended outright. They are counted, and they can take a day
+  that far past its allowance of minutes. With fewer than `least_minutes`
+  left in a day, those minutes go unused.
+- A pass of `loop` that ends with an error of the runner's own is printed
+  and the loop goes on. Nobody is told beyond that print, unless the pass
+  had started a session: then the next pass stops the runner and says so.
+- The turn among the lead's bets is counted from the sessions logged on
+  the board, so it jumps when a bet is moved to the retired ones.
+- Ending one session without ending a runner that loops uses a signal
+  that only some systems have. Elsewhere `stop --now` ends the runner
+  with the session.
+- "Got nowhere" means: still due, and no commit. A session that commits
+  something useless every time is not caught by that rule, only by the
+  daily allowance and the drift check.
+- A usage limit and a declined task are recognised only by the patterns
+  the human gives the launcher. Without them, each is an ordinary run
+  that got nowhere.
+- Tokens are each tool's own figure, read from the last line of output
+  that carries one. The runner does not check it, and the tools do not
+  count alike.
+- A session in progress is not ended when the machine gets into trouble.
+  The guard tells the human, and the runner starts nothing more except
+  the resource manager.
+- A runner that is ended from outside leaves its session running. The
+  next pass notices from the lock file, starts nothing and tells the
+  human. It recognises that session by its process group number; a
+  number that the system has since given to something else would hold
+  the runner back until the human runs `resume`.
+- What a session leaves running in the background after it ends is not
+  followed, unless it was started through `job.py`.
+- Every session is fresh. A role elected as one persistent session is
+  started fresh all the same, with a warning from `run.py check`.
+- Only Linux was tried.
+
 **The guard and jobs**
 
 - Nothing is watched unless the guard is scheduled. The status page says
@@ -320,4 +500,4 @@ What is checked, and how far to trust it.
 
 - Tested on Linux with one version of Python and of git. See the README.
 - The role prompts have not yet been tried over a long run.
-- Token spend is not measured.
+- Token spend is measured only as each tool reports it.

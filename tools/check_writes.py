@@ -40,7 +40,8 @@ outside its lane. Whatever the table says, no role may change roles/,
 tools/ or SOURCE.json, no role may change or remove a request to the human
 (inbox/ALERT-*) once it exists, and no role may put a link where a file
 belongs. The status page and the tools' machine-local records are not
-checked.
+checked, and what the runner's sessions printed (board/metrics/sessions/)
+is not read.
 
 How the files of the harness are compared. Every file of the installed
 harness is read from disk and compared, byte for byte, with the last
@@ -86,16 +87,32 @@ import subprocess  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
+
 PROTECTED = ("roles/", "tools/", "SOURCE.json")
 PARTS = ("board", "roles", "tools", "SOURCE.json")
 NOT_CHECKED = ("board/STATUS.md", "board/metrics/guard.jsonl", "board/metrics/notify-state.json",
-               "board/metrics/notifications.jsonl", "board/metrics/checkin.json")
+               "board/metrics/notifications.jsonl", "board/metrics/checkin.json", "board/metrics/runs.jsonl",
+               "board/metrics/runner-state.json")
+SESSION_OUTPUT = "board/metrics/sessions"   # what the runner's sessions printed; it can be large, and is not read
 REQUEST = re.compile(r"board/inbox/alert[^/]*\Z", re.I)
 # what the tools leave beside those records while they write them, and this check's own record of
 # how the files stood when a session began
-LOCAL = re.compile(r"board/metrics/(notify-state\.json\.lock|session-[A-Za-z0-9_-]+\.json"
-                   r"|(notify-state\.json|guard\.jsonl|session-[A-Za-z0-9_-]+\.json)\.\d+\.tmp)\Z")
+LOCKS = (
+    r"notify-state\.json\.lock",
+    r"runner\.lock",
+    r"runner-state\.json\.lock",
+)
+WRITTEN_WHOLE = (       # each is written beside itself first, as NAME.<process id>.tmp, and moved into place
+    r"guard\.jsonl",
+    r"notify-state\.json",
+    r"runner-state\.json",
+    r"session-[A-Za-z0-9_-]+\.json",
+)
+LOCAL = re.compile(r"board/metrics/(session-[A-Za-z0-9_-]+\.json|" + "|".join(LOCKS)
+                   + r"|(" + "|".join(WRITTEN_WHOLE) + r")\.\d+\.tmp)\Z")
 LINK = "a link, and a role writes ordinary files"
+UNREADABLE = "it cannot be read, so it cannot be checked"
 
 
 def machine_local(inner):
@@ -129,6 +146,25 @@ class Git:
 
     def empty_tree(self):
         return self("hash-object", "-t", "tree", os.devnull).strip()
+
+
+def commit_at(git):
+    """The commit the working tree is at, or None on a branch that has no
+    commit yet. Anything else raises CannotCheck: a git that fails, or a
+    commit that cannot be read, is not a repository without commits, and
+    what is held against "no commit" would be held against nothing."""
+    found = git.raw("rev-parse", "-q", "--verify", "HEAD^{commit}")
+    if found.returncode == 0:
+        return found.stdout.decode("ascii", "replace").strip()
+    on = git.raw("symbolic-ref", "-q", "HEAD")
+    if found.returncode == 1 and on.returncode == 0 and on.stdout.strip():
+        # asked as the bytes git gave: the name of a branch need not be text this locale can encode
+        there = git.raw("rev-parse", "-q", "--verify", on.stdout.strip())
+        if there.returncode == 1 and not there.stderr.strip():
+            return None                 # the branch is named and does not exist: nothing was committed
+    said = (found.stderr or on.stderr).decode("utf-8", "replace").strip()
+    raise CannotCheck("git could not say which commit the working tree is at"
+                      + (f": {said[:200]}" if said else ""))
 
 
 def pattern_regex(pattern):
@@ -293,6 +329,9 @@ def on_disk(top, prefix):
                 nested.append(relative(folder))
                 dirs[:] = [name for name in dirs if name != b".git"]
                 files = [name for name in files if name != b".git"]
+            if relative(folder) == prefix + os.path.dirname(SESSION_OUTPUT):
+                dirs[:] = [name for name in dirs if name != os.path.basename(SESSION_OUTPUT).encode()
+                           or os.path.islink(os.path.join(folder, name))]
             for name in dirs:
                 if os.path.islink(os.path.join(folder, name)):
                     found[relative(os.path.join(folder, name))] = os.path.join(folder, name)
@@ -343,7 +382,10 @@ def working_tree(git, prefix, head):
     stands now, as one word})."""
     committed = committed_entries(git, head, prefix)
     disk, nested = on_disk(git.top, prefix)
-    modes = git.raw("config", "--bool", "core.fileMode").stdout.strip() != b"false"
+    asked = git.raw("config", "--bool", "core.fileMode")
+    if asked.returncode not in (0, 1):  # 1: not set
+        raise CannotCheck("git could not say whether it records which files may be run")
+    modes = asked.stdout.strip() != b"false"
     changed, refused, contents = set(), {}, {}
     for path, full in disk.items():
         mode, data = disk_entry(full, modes)
@@ -359,7 +401,7 @@ def working_tree(git, prefix, head):
         if mode == "other":
             refused[path] = "not an ordinary file"
         elif mode == "unreadable":
-            refused[path] = "it cannot be read, so it cannot be checked"
+            refused[path] = UNREADABLE
     for path, before in committed.items():
         if path not in disk:
             changed.add(path)
@@ -456,9 +498,12 @@ def show(text):
 
 def table_at(git, prefix, revision):
     """The table as committed at `revision`, or None if that commit has none."""
+    # asked in two steps: git answers a file that is not there and a failure of its own with the same status
+    if not git.lines("ls-tree", "-z", revision, "--", f"{prefix}roles/permissions.json"):
+        return None
     shown = git.raw("show", f"{revision}:{prefix}roles/permissions.json")
     if shown.returncode != 0:
-        return None
+        raise CannotCheck(f"git could not show roles/permissions.json as committed at {revision[:12]}")
     try:
         table = json.loads(shown.stdout.decode("utf-8"))
     except ValueError as exc:
@@ -475,7 +520,7 @@ def session_record(harness, role):
 
 
 def check_tree(git, role, harness, prefix, out, begin=False):
-    head = "HEAD" if git.raw("rev-parse", "--verify", "-q", "HEAD^{commit}").returncode == 0 else None
+    head = "HEAD" if commit_at(git) else None
     permissions = table_at(git, prefix, "HEAD") if head else None
     if permissions is None:
         try:
@@ -488,6 +533,15 @@ def check_tree(git, role, harness, prefix, out, begin=False):
         raise CannotCheck(f"unknown role '{role}'; known: {known}")
     record = session_record(harness, role)
     paths, refused, versions, stands = working_tree(git, prefix, head)
+    # A file that cannot be read is a part of the tree this check has not seen. It is not held against a lane
+    # and passed over: whatever is written in it now, and whatever a session writes in it, nobody can tell.
+    blind = sorted(path for path, why in refused.items() if why is UNREADABLE
+                   and not (inner_path(path, prefix) is not None and machine_local(inner_path(path, prefix))))
+    unseen = (f"{len(blind)} file{'s' if len(blind) != 1 else ''} cannot be read, so what is in "
+              f"{'them' if len(blind) != 1 else 'it'} cannot be checked: "
+              + ", ".join(show(path) for path in blind[:10]) + (" and more" if len(blind) > 10 else ""))
+    if begin and blind:
+        raise CannotCheck(unseen)
     if begin:
         began = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         tmp = record.with_name(f"{record.name}.{os.getpid()}.tmp")
@@ -546,9 +600,14 @@ def check_tree(git, role, harness, prefix, out, begin=False):
             if inner is not None and machine_local(inner):
                 continue
             if head_now != head_then:
-                if not (isinstance(head_then, str) and head_now) or git.raw(
-                        "diff-tree", "--quiet", "-r", "--no-renames", head_then, head_now, "--", path).returncode != 0:
-                    continue            # a commit made since then took the change in, or that cannot be told
+                if not (isinstance(head_then, str) and head_now):
+                    continue            # no commit to compare with: that cannot be told
+                same = git.raw("diff-tree", "--quiet", "-r", "--no-renames", head_then, head_now, "--", path)
+                if same.returncode == 1:
+                    continue            # a commit made since then took the change in
+                if same.returncode != 0:
+                    raise CannotCheck(f"git could not compare {show(path)} between the commit the session "
+                                      f"began at and this one")
             gone += 1
             out(f"gone since this session began: {show(path)}: it differed from the last commit then and matches "
                 f"it now, and no commit took the change in. Work that was not committed has been put back or "
@@ -556,6 +615,8 @@ def check_tree(git, role, harness, prefix, out, begin=False):
     out(f"files on disk: {len(paths)} changed paths, {bad} outside the lane of '{role}'"
         + (f"; {before} unchanged since the session began at {began}; {gone} gone since then"
            if earlier is not None else ""))
+    if blind:
+        raise CannotCheck(unseen)       # after the rest was said: what could be seen is above
     return bad + gone
 
 
@@ -655,7 +716,10 @@ def check_history(git, since, prefix, out):
                 if mode in ("000000", "120000", "160000"):
                     return None         # nothing, a link or a repository: not a file with lines
                 shown = git.raw("cat-file", "blob", f"{revision}:{path}")
-                return shown.stdout if shown.returncode == 0 else None
+                if shown.returncode != 0:
+                    # not "no content": a file held against nothing would pass a rule that keeps its lines
+                    raise CannotCheck(f"git could not show {show(path)} as it was in commit {revision[:12]}")
+                return shown.stdout
             return [(content(old, changes[path][0]), content(commit, changes[path][1]))]
 
         for path in paths:

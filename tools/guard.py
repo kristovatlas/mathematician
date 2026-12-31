@@ -44,6 +44,7 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import job  # noqa: E402
@@ -461,7 +462,7 @@ def tell_human(harness, findings):
                     priority=5 if any(f.get("critical") for f in alerts) else 4,
                     kind="alert", keys=keys, prefix="guard:")
     except (notify.NotifyError, SystemExit, OSError) as exc:
-        print(f"guard: could not tell the human: {exc}", file=sys.stderr)
+        textio.complain(f"guard: could not tell the human: {exc}")
 
 
 def report(findings):

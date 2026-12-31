@@ -225,6 +225,30 @@ class PageTest(Base):
         for days in ("0", "-1", "nan", "inf"):
             self.assertEqual(subprocess.run(tool + ["--days", days], capture_output=True).returncode, 2, days)
 
+    def test_the_runner_s_block_says_whether_there_is_one_and_whether_it_is_on(self):
+        page = self.page()
+        self.assertIn("## Runner", page)
+        self.assertIn('The runner is **off** ("enabled" in board/runner.json): roles are started by hand. '
+                      "In the last 24 hours: 0 of 24 sessions, 0 of 480 minutes.", page)
+        self.assertIn("It has started no session yet.", page)
+        (self.board / "runner.json").write_text("{")
+        self.assertIn("**board/runner.json cannot be read.**", self.page())
+        (self.board / "runner.json").unlink()                  # an install from before the runner
+        self.assertIn("No runner is set up here: roles are started by hand.", self.page())
+        self.assertIn("| lead | Big Model 6.3 | - | fresh | - | hand |", self.page())
+
+    def test_a_run_on_record_dated_in_the_future_does_not_make_a_role_look_done(self):
+        (self.board / "metrics" / "runs.jsonl").write_text(json.dumps(
+            {"role": "briefer", "start": self.clock + 9e6, "end": self.clock + 9e6, "outcome": "ok"}) + "\n")
+        due = dict(status.queue(self.data()))
+        self.assertEqual(due["briefer"], "runs daily and no commit names it yet")
+        (self.board / "metrics" / "runs.jsonl").write_text(json.dumps(
+            {"role": "briefer", "start": self.clock - 600, "end": self.clock - 300, "outcome": "failed"}) + "\n")
+        self.assertIn("briefer", dict(status.queue(self.data())))       # a run that failed is not the work done
+        (self.board / "metrics" / "runs.jsonl").write_text(json.dumps(
+            {"role": "briefer", "start": self.clock - 600, "end": self.clock - 300, "outcome": "ok"}) + "\n")
+        self.assertNotIn("briefer", dict(status.queue(self.data())))
+
     def test_the_page_can_be_printed_where_only_ascii_is_allowed(self):
         (self.board / "inbox" / "ALERT-2030-01-01-x.md").write_text("# Théorème ∀x∃y is false\n", encoding="utf-8")
         env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0", PYTHONIOENCODING="ascii")
@@ -236,6 +260,24 @@ class PageTest(Base):
                               capture_output=True, env=env, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("Théorème ∀x∃y is false", (self.board / "STATUS.md").read_text(encoding="utf-8"))
+
+
+class LinkedPathTest(Base):
+    def test_positive_control_a_harness_reached_through_a_link_gets_the_same_page(self):
+        """The paths on the page are held against the repository's top, which git names without links."""
+        folder = self.add_bet()
+        self.log(folder, "one")
+        self.commit("a session", "lead")
+        link = Path(self.tmp.name) / "by-another-name"
+        try:
+            os.symlink(self.repo, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("no links here")
+        direct = status.to_markdown(status.build(status.gather(self.harness, now=self.clock + 60, days=7)))
+        linked = status.to_markdown(status.build(status.gather(link / self.harness.relative_to(self.repo),
+                                                               now=self.clock + 60, days=7)))
+        self.assertIn("b1", direct)
+        self.assertEqual(linked, direct)
 
 
 class SinceTest(Base):
@@ -551,8 +593,13 @@ class QueueTest(Base):
         (self.board / "inbox" / "watch-2030-01-01-x.md").write_text("a new paper\n")
         due = self.roles()
         self.assertTrue(due["verifier"][0].startswith("1 note waiting in the inbox"))
-        self.assertTrue(due["lead"][0].startswith("1 note waiting in the inbox"))
         self.assertTrue(due["literature-scout"][0].startswith("1 note waiting in the inbox"))
+        # the lead does no work while no bet is open, so a note alone does not call it
+        self.assertNotIn("lead", due)
+        self.add_bet("s1", "active", "small")
+        due = self.roles()
+        self.assertTrue(due["lead"][0].startswith("bet s1 is open for work"))
+        self.assertTrue(due["lead"][1].startswith("1 note waiting in the inbox"))
         (self.board / "inbox" / "ALERT-2030-01-01-x.md").write_text("for the human\n")
         self.assertEqual({role: len(reasons) for role, reasons in self.roles().items()}, {
             role: len(reasons) for role, reasons in due.items()})         # a request to the human calls no role

@@ -58,9 +58,10 @@ class InstallTest(unittest.TestCase):
         self.assertNotIn("incomplete", record)
         self.assertNotIn("replacing", record)
         self.assertEqual(record["harness"], "mathematician")
-        self.assertEqual(sorted(record["files"]),
-                         sorted(p.relative_to(self.dest).as_posix() for name in ("roles", "tools")
-                                for p in (self.dest / name).rglob("*") if p.is_file()))
+        self.assertEqual(sorted(record["files"]),           # and the one file under board/ that is the harness's own
+                         sorted([p.relative_to(self.dest).as_posix() for name in ("roles", "tools")
+                                 for p in (self.dest / name).rglob("*") if p.is_file()]
+                                + ["board/metrics/.gitignore"]))
 
         (self.dest / "board" / "GOAL.md").write_text("our goal\n")
         created, kept, _, _ = install.install(self.dest)
@@ -392,6 +393,29 @@ class InstallTest(unittest.TestCase):
                               text=True)
         self.assertEqual((done.returncode, done.stdout), (0, "no bets yet\n"), done.stderr)
 
+    def test_a_tool_s_record_of_this_machine_left_in_the_checkout_is_not_installed_as_a_template(self):
+        strays = ["metrics/guard.jsonl", "metrics/runner-state.json", "metrics/runs.jsonl",
+                  "metrics/notify-state.json", "metrics/sessions/20300101T000000Z-lead.log"]
+        made = []
+        try:
+            for name in strays:
+                path = install.SOURCE / "board" / name
+                if not path.exists():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("{}\n")
+                    made.append(path)
+            install.install(self.dest)
+        finally:
+            for path in made:
+                path.unlink()
+            sessions = install.SOURCE / "board" / "metrics" / "sessions"
+            if sessions.is_dir() and not any(sessions.iterdir()):
+                sessions.rmdir()
+        for name in strays:
+            self.assertFalse((self.dest / "board" / name).exists(), name)
+        self.assertTrue((self.dest / "board" / "metrics" / "README.md").is_file())
+        self.assertTrue((self.dest / "board" / "runner.json").is_file())
+
     def test_a_bet_copied_from_the_template_has_every_file_the_gates_read(self):
         install.install(self.dest)
         shutil.copytree(self.dest / "board" / "bets" / "TEMPLATE", self.dest / "board" / "bets" / "b1")
@@ -405,14 +429,60 @@ class InstallTest(unittest.TestCase):
                          "--notify", "file", "--notify-to", str(Path(self.tmp.name) / "sink.txt"))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("ready.", done.stdout)
-        lines = [line.strip() for line in done.stdout.splitlines() if "guard.py" in line or "notify.py' sweep" in line]
-        self.assertEqual(len(lines), 2, done.stdout)
-        for line in lines:                                 # absolute paths, quoted, so they run from anywhere
-            ran = subprocess.run(line, shell=True, capture_output=True, text=True, cwd="/", timeout=120)
-            self.assertIn(ran.returncode, (0, 1, 2), ran.stderr)
-            self.assertNotIn("No such file", ran.stderr)
-            self.assertNotIn("Traceback", ran.stderr)
+        lines = [line.strip() for line in done.stdout.splitlines() if "run.py' once" in line]
+        self.assertEqual(len(lines), 1, done.stdout)
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        page = self.dest / "board" / "STATUS.md"
+        before = page.read_text(encoding="utf-8")
+        # an absolute path, quoted, so the line runs from anywhere; one pass does the guard, the sweep and the page
+        ran = subprocess.run(lines[0], shell=True, capture_output=True, text=True, cwd="/", timeout=120)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertNotIn("Traceback", ran.stderr)
+        self.assertIn("the runner is not enabled in board/runner.json, so no role was started", ran.stdout)
         self.assertTrue((self.dest / "board" / "metrics" / "guard.jsonl").is_file())
+        self.assertNotEqual(page.read_text(encoding="utf-8"), before)
+        self.assertFalse((self.dest / "board" / "metrics" / "runs.jsonl").exists())
+
+    def test_the_command_says_that_who_pays_for_a_session_is_the_user_s_to_set(self):
+        # said whether or not the install is ready
+        for words, ready in (((), False), (("--default-model", "Model A"), False),
+                             (("--default-model", "Model A", "--notify", "none"), True)):
+            with self.subTest(words=words):
+                done = self.tool(str(self.dest), *words)
+                said = " ".join(done.stdout.split())
+                self.assertEqual("NOT READY" in said, not ready, said)
+                self.assertIn("Who pays for a session is set in each model's own tool, not here", said)
+                self.assertIn("Setting that up is your responsibility; the harness does not look at it and "
+                              "does not warn about it", said)
+
+    def test_positive_control_a_projects_own_rules_in_the_harness_ignore_file_are_not_lost(self):
+        install.install(self.dest)
+        ours = self.dest / "board" / "metrics" / ".gitignore"
+        template = (ROOT / "board" / "metrics" / ".gitignore").read_bytes()
+        self.assertEqual(ours.read_bytes(), template)
+        install.install(self.dest)                          # as an install left it: written again, nothing said
+        ours.write_bytes(template + b"private-*.csv\n")     # a rule of the project's own, in the harness's file
+        said = self.refused(self.dest)
+        for part in ("board/metrics/.gitignore", "board/.gitignore", "--replace-changed", "Nothing was changed"):
+            self.assertIn(part, said)
+        self.assertIn(b"private-*.csv", ours.read_bytes())
+        done = self.tool(str(self.dest), "--replace-changed")
+        self.assertNotIn("no install of this harness wrote", done.stderr)
+        self.assertIn("roles and tools replaced", done.stdout)
+        self.assertEqual(ours.read_bytes(), template)
+        # what an earlier install wrote, with other lines than this one writes, is the harness's own: replaced
+        record = json.loads((self.dest / "SOURCE.json").read_text())
+        self.assertEqual(record["files"]["board/metrics/.gitignore"], install.fingerprint(ours))
+        ours.write_bytes(b"# as an earlier version of the harness wrote it\nruns.jsonl\n")
+        record["files"]["board/metrics/.gitignore"] = install.fingerprint(ours)
+        (self.dest / "SOURCE.json").write_text(json.dumps(record))
+        install.install(self.dest)
+        self.assertEqual(ours.read_bytes(), template)
+        # and a project's own file there, where no install was made yet, is not replaced either
+        other = self.project / "second"
+        (other / "board" / "metrics").mkdir(parents=True)
+        (other / "board" / "metrics" / ".gitignore").write_text("private-*.csv\n")
+        self.assertIn("board/metrics/.gitignore", self.refused(other))
 
     def test_the_guard_settings_that_are_installed_can_be_used_as_they_are(self):
         install.install(self.dest)

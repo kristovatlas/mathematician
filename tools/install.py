@@ -8,9 +8,18 @@
 
 Installing copies roles/ and tools/ into DEST, replacing what a previous
 install put there, and creates DEST/board/ from the templates. A file that
-already exists under DEST/board/ is left as it is, with two exceptions
+already exists under DEST/board/ is left as it is, with three exceptions
 named below: the board belongs to the project. A template that is missing
 is put back.
+
+DEST/board/metrics/.gitignore is the first exception. It is the harness's
+own and is written again every time, because it names the records that
+the tools of this version keep on the machine and that git must leave
+alone. An update would otherwise leave the records of a newer tool open to
+a commit. If it holds lines that no install wrote, the install stops and
+changes nothing, unless --replace-changed is given: writing it again would
+lose them. DEST/board/.gitignore is the project's, is left as it is, and
+is where rules of your own go.
 
 DEST/SOURCE.json records that this harness was installed, from which
 commit, and every file the install put in roles/ and tools/ with a
@@ -57,15 +66,19 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import bets  # noqa: E402
+import check_writes  # noqa: E402
+import runrecord  # noqa: E402
 import models  # noqa: E402
 import notify  # noqa: E402
 
 SOURCE = Path(__file__).resolve().parent.parent
 SKIP = shutil.ignore_patterns("__pycache__", "*.pyc")
 COPIED = ("roles", "tools")
+OURS = ("metrics/.gitignore",)       # under board/ and the harness's own all the same: written again every time
 NAME, FORMAT = "mathematician", 2    # what an install record says it is, and the version of its layout
 
 
@@ -89,8 +102,11 @@ def fingerprint(path):
 
 
 def incoming():
-    """{path: fingerprint} of every file an install puts in roles/ and tools/."""
-    return {path: fingerprint(full) for name in COPIED for path, full in source_files(name).items()}
+    """{path: fingerprint} of every file an install puts in roles/ and
+    tools/, and of the files under board/ that it writes again each time."""
+    found = {path: fingerprint(full) for name in COPIED for path, full in source_files(name).items()}
+    found.update({f"board/{inside}": fingerprint(SOURCE / "board" / inside) for inside in OURS})
+    return found
 
 
 def install_record(dest):
@@ -214,6 +230,23 @@ def preflight(dest, replace_changed=False):
         if target.is_symlink() or (target.exists() and target.is_dir() != template.is_dir()):
             raise SystemExit(f"{target} is a link, or a file where a directory belongs (or the reverse); "
                              f"nothing was changed")
+    # The harness's own files under board/ are written again by every install. One that holds what no install
+    # wrote would lose it, and with a file of rules for git that is a project's files no longer being ignored.
+    known, fresh, own = earlier_files(record) if record is not None else {}, incoming(), []
+    for inside in OURS:
+        target = dest / "board" / inside
+        if target.is_file():
+            try:
+                now = fingerprint(target)
+            except OSError as exc:
+                raise SystemExit(f"{target} cannot be read ({exc.strerror}); nothing was changed")
+            if now != fresh[f"board/{inside}"] and now not in known.get(f"board/{inside}", ()):
+                own.append(f"board/{inside}")
+    if own and not replace_changed:
+        raise SystemExit(f"{dest}: the install writes these files again, and they hold lines that no install of "
+                         f"this harness wrote: {', '.join(own)}. Rules of your own for git go in "
+                         f"board/.gitignore, which is yours and is left as it is. Move them there, then run "
+                         f"again with --replace-changed. Nothing was changed.")
     if (dest / "board").is_dir():
         # against the roles that are about to be installed: DEST may hold no table of its own yet
         try:
@@ -267,16 +300,20 @@ def install(dest, replace_changed=False):
         fresh.rename(dest / name)
     created = kept = 0
     for template in sorted((SOURCE / "board").rglob("*")):
+        inside = template.relative_to(SOURCE / "board").as_posix()
+        if inside != "STATUS.md" and (check_writes.machine_local(f"board/{inside}")
+                                      or (inside + "/").startswith(runrecord.SESSIONS_DIR + "/")):
+            continue                    # a tool's record of this machine, left in the checkout: not a template
         target = dest / "board" / template.relative_to(SOURCE / "board")
         if template.is_dir():
             target.mkdir(parents=True, exist_ok=True)
-        elif target.exists():
+        elif target.exists() and inside not in OURS:
             kept += 1
         else:
+            created += not target.exists()
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(template, target)
             writable(target)
-            created += 1
     (dest / "SOURCE.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return created, kept, commit, dirty
 
@@ -366,7 +403,8 @@ def main(argv=None):
     parser.add_argument("--notify-to", metavar="VALUE",
                         help="ntfy: a file holding the topic; command: the command; file: the file")
     parser.add_argument("--replace-changed", action="store_true",
-                        help="replace installed roles and tools even where they were changed after the install")
+                        help="replace installed roles and tools, and the harness's own files under board/, "
+                             "even where they were changed after the install")
     args = parser.parse_args(argv)
     chosen = (args.default_model, args.model, args.effort)
     if args.verify:
@@ -392,12 +430,14 @@ def main(argv=None):
     print("\nStill to do by hand:")
     print(f"- {harness / 'board' / 'guard.json'} watches only this project's disk and repository. Add your "
           f"scratch volume and the directories that hold jobs.")
-    print("- Schedule the guard and the sweep, for example every five minutes from cron:")
+    print("- Schedule the runner's pass, for example every five minutes from cron. Each pass runs the guard "
+          "and the sweep and rewrites the status page. It starts roles only once board/runner.json says "
+          "\"enabled\": true and names a launcher for them; see run.py --help.")
     quote, python, tools = shlex.quote, sys.executable or "python3", harness / "tools"
-    print(f"    {quote(python)} {quote(str(tools / 'guard.py'))} --config "
-          f"{quote(str(harness / 'board' / 'guard.json'))} --quiet --notify "
-          f"--log {quote(str(harness / 'board' / 'metrics' / 'guard.jsonl'))}")
-    print(f"    {quote(python)} {quote(str(tools / 'notify.py'))} sweep")
+    print(f"    {quote(python)} {quote(str(tools / 'run.py'))} once")
+    print("- Who pays for a session is set in each model's own tool, not here: the login or the key you gave "
+          "it. Setting that up is your responsibility; the harness does not look at it and does not warn "
+          "about it. Check it as the user the timer runs as, before you switch the runner on.")
     if not not_ready:
         print("\nready. Send a test message with 'notify.py test' and confirm that it arrives.")
     return not_ready

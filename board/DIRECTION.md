@@ -5,6 +5,7 @@
 
 Last direction review:
 Next review due:      > as YYYY-MM-DD; the status page lists the review as due after it
+Lead sessions go to:  > bet ids in turn, separated by commas, as in: b1, b1, b1, s2. A bet named twice gets two turns. Left empty, main bets come first
 
 ## Main bet
 
@@ -17,7 +18,7 @@ Next review due:      > as YYYY-MM-DD; the status page lists the review as due a
 
 ## Where the next lead sessions go
 
-> Which bet the lead is started on. Of every ten lead sessions: main bet __, small bets __.
+> Why the turns on the line "Lead sessions go to" are what they are. Of every ten lead sessions: main bet __, small bets __.
 
 ## The current obstacle
 

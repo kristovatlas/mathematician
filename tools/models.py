@@ -4,7 +4,8 @@
     models.py show  [--harness DIR]
     models.py check [--harness DIR]
     models.py get ROLE [--profile NAME] [--harness DIR]
-    models.py set [--default-model M] [--model ROLE=M ...] [--effort ROLE=E ...] [--harness DIR]
+    models.py set [--default-model M] [--model ROLE=M ...] [--effort ROLE=E ...]
+                  [--command ROLE=LAUNCHER ...] [--harness DIR]
 
 The human elects a model for every role when the harness is installed, and
 the choice is recorded in board/models.json. No role may change that file.
@@ -26,14 +27,20 @@ the choice is recorded in board/models.json. No role may change that file.
 A role with no entry of its own, or with a field left empty, takes the
 default. A profile is a named variation of a role's entry, for a role that
 is run in more than one way; a bet card can name the profile the lead
-should use on that bet.
+should use on that bet. A profile called "fallback" is the one the runner
+turns to when the role's first model has reached a usage limit or has
+declined a task.
 
 Fields:
-    model     the name of the model the human chose for the role
-    command   how to start it; for a runner to use
+    model     the name of the model the human chose for the role; when a
+              runner starts the role, the name its tool knows the model by
+    command   the launcher that starts it: a name defined in
+              board/runner.json (see run.py). A role without one is not
+              started by the runner and stays for the human to start
     effort    the effort or reasoning setting, in that model's own terms
     session   "fresh": every run is a new session (the default);
-              "persistent": one long session that keeps its context
+              "persistent": one long session that keeps its context. The
+              runner starts every session fresh
     note      anything else the person starting the role should know
 
 "check" exits 1 when a role has no model or the file has a mistake. It
@@ -47,6 +54,7 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 
@@ -148,7 +156,7 @@ def problems(data, roles):
     return errors, warnings
 
 
-def assign(data, roles, default_model=None, models=(), efforts=()):
+def assign(data, roles, default_model=None, models=(), efforts=(), commands=()):
     """Apply choices given on a command line. Returns the changed election."""
     data.setdefault("default", {})
     data.setdefault("roles", {})
@@ -156,7 +164,7 @@ def assign(data, roles, default_model=None, models=(), efforts=()):
         if not default_model.strip() or "\n" in default_model:
             raise SystemExit("the default model needs a name, on one line")
         data["default"]["model"] = default_model.strip()
-    for field, pairs in (("model", models), ("effort", efforts)):
+    for field, pairs in (("model", models), ("effort", efforts), ("command", commands)):
         for pair in pairs:
             role, sep, value = pair.partition("=")
             if not sep or not value.strip() or "\n" in value:
@@ -168,13 +176,14 @@ def assign(data, roles, default_model=None, models=(), efforts=()):
 
 
 def rows(data, roles):
-    """A header and one row per role: role, model, effort, session, profiles."""
-    out = [("role", "model", "effort", "session", "profiles")]
+    """A header and one row per role: role, model, effort, session,
+    profiles, and the launcher a runner starts it with."""
+    out = [("role", "model", "effort", "session", "profiles", "started by")]
     for role in roles:
         entry = resolve(data, role)
         profiles = sorted(data.get("roles", {}).get(role, {}).get("profiles", {}))
         out.append((role, entry.get("model") or "(none)", entry.get("effort") or "-",
-                    entry["session"], ", ".join(profiles) or "-"))
+                    entry["session"], ", ".join(profiles) or "-", entry.get("command") or "hand"))
     return out
 
 
@@ -215,6 +224,7 @@ def main(argv=None):
             part.add_argument("--default-model")
             part.add_argument("--model", action="append", default=[], metavar="ROLE=MODEL")
             part.add_argument("--effort", action="append", default=[], metavar="ROLE=EFFORT")
+            part.add_argument("--command", action="append", default=[], metavar="ROLE=LAUNCHER")
     args = parser.parse_args(argv)
     harness = harness_dir(args.harness)
     if args.action == "get":
@@ -228,7 +238,7 @@ def main(argv=None):
         return 0
     if args.action == "set":
         data, roles = load(harness)
-        save(harness, assign(data, roles, args.default_model, args.model, args.effort))
+        save(harness, assign(data, roles, args.default_model, args.model, args.effort, args.command))
     status = report(harness)
     return 0 if args.action == "show" else status
 

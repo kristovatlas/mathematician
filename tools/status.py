@@ -33,6 +33,7 @@ import hashlib
 import html
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -40,6 +41,7 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import bets  # noqa: E402
@@ -48,6 +50,7 @@ import guard  # noqa: E402
 import job  # noqa: E402
 import models  # noqa: E402
 import notify  # noqa: E402
+import runrecord  # noqa: E402
 from board import field, first_line, one_line, read, read_json, sections, stamp  # noqa: E402
 
 DEFAULT_DAYS = 7
@@ -55,7 +58,8 @@ GUARD_STALE_MINUTES = 30
 LIST_LIMIT = 15
 FILE_BYTES = 2**20
 NOT_BOARD = ("STATUS.md", "metrics/guard.jsonl", "metrics/notify-state.json", "metrics/notifications.jsonl",
-             "metrics/checkin.json")
+             "metrics/checkin.json", "metrics/runs.jsonl", "metrics/runner-state.json")
+RUNS_SHOWN = 8
 SESSION_RECORD = re.compile(r"metrics/session-[^/]+\.json")
 OBSTRUCTION_NOTE = re.compile(r"obstruction-(?:\d{4}-\d{2}-\d{2}-)?(.+?)(?:\.md)?\Z", re.S)
 
@@ -85,9 +89,14 @@ def table_rows(text):
 def snapshot(board):
     """The content of every file on the board, by path, without the page
     itself and the tools' machine-local records."""
-    found = {}
+    found, paths = {}, []
     board = Path(board)
-    for path in sorted(board.rglob("*")):
+    for folder, dirs, files in os.walk(board):
+        inside = Path(folder).relative_to(board).as_posix()
+        if inside == os.path.dirname(runrecord.SESSIONS_DIR):      # what sessions printed is no part of the board
+            dirs[:] = [entry for entry in dirs if entry != os.path.basename(runrecord.SESSIONS_DIR)]
+        paths += [Path(folder, entry) for entry in files]
+    for path in sorted(paths):
         name = path.relative_to(board).as_posix()
         if (not path.is_file() or name in NOT_BOARD or name.endswith((".lock", ".tmp"))
                 or SESSION_RECORD.fullmatch(name)):
@@ -310,7 +319,7 @@ def number(value):
 
 def gather(harness, now=None, days=None):
     """Everything the page shows, as plain data."""
-    harness = Path(harness)
+    harness = Path(harness).resolve()   # as git names it: the paths below are held against the repository's top
     board = harness / "board"
     now = time.time() if now is None else now
     repo = Repo(harness)
@@ -355,7 +364,11 @@ def gather(harness, now=None, days=None):
 
     direction = read(board / "DIRECTION.md")
     parts = sections(direction)
+    # the bets that lead sessions go to, in turn: ids separated by commas or spaces
+    turns = [name for name in re.split(r"[,\s]+", field(direction, "Lead sessions go to")) if name]
     data["direction"] = {"review_due": field(direction, "Next review due"),
+                         "lead_bets": turns if all(re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in turns) else [],
+                         "lead_bets_as_written": field(direction, "Lead sessions go to"),
                          "main": parts.get("Main bet", ""), "obstacle": parts.get("The current obstacle", "")}
 
     obligations = read(board / "OBLIGATIONS.md")
@@ -403,6 +416,13 @@ def gather(harness, now=None, days=None):
     table = read_json(harness / "roles" / "permissions.json")
     data["roles"] = table if isinstance(table, dict) else {}
     data["last_ran"] = repo.role_commits() if repo.top else {}
+    runs = runrecord.records(harness, now)
+    settings = read_json(board / "runner.json")
+    data["runner"] = {"settings": settings if isinstance(settings, dict) else None,
+                      "present": (board / "runner.json").exists(),
+                      "state": runrecord.read_state(harness), "runs": runs[-RUNS_SHOWN:],
+                      "damaged": runrecord.damage(harness, now),
+                      "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
     inbox = board / "inbox"
     # which bets have an obstruction report, and whether it still waits in the inbox
@@ -420,6 +440,18 @@ def gather(harness, now=None, days=None):
             except OSError:
                 pass
     return data
+
+
+def last_done(data, role):
+    """When a role last did its work: its last commit, or the end of its
+    last run by the runner that ended well, whichever is later. (time or
+    None, "committed" or "ran")"""
+    committed = data["last_ran"].get(role)
+    ran = data.get("runner", {}).get("last_ok", {}).get(role)
+    ran = ran if number(ran) and ran <= data["now"] + 60 else None
+    if ran is not None and (committed is None or ran > committed):
+        return ran, "ran"
+    return committed, "committed"
 
 
 def queue(data):
@@ -450,7 +482,7 @@ def queue(data):
     trouble = data.get("guard_trouble")
     if trouble and isinstance(data["roles"].get("resource-manager"), dict):
         began, message = trouble
-        last = data["last_ran"].get("resource-manager")
+        last = last_done(data, "resource-manager")[0]
         if began is None or last is None or last <= began:
             out.append(("resource-manager", f"the guard reports trouble it has not looked at: {one_line(message)[:120]}"))
     for role, rules in sorted(data["roles"].items()):
@@ -458,17 +490,19 @@ def queue(data):
             continue
         prefixes = tuple(p for p in rules.get("handles", []) if isinstance(p, str))
         mine = [age for name, age in data["notes"].items() if prefixes and name.startswith(prefixes)]
+        if role == "lead" and not any(bet["open"] for bet in data["bets"]):
+            mine = []       # the lead does no work while no bet is open, so a note alone does not make it due
         if mine:
             out.append((role, f"{len(mine)} note{'s' if len(mine) != 1 else ''} waiting in the inbox, "
                               f"the oldest for {notify.span(max(mine))}"))
         every = rules.get("every_days")
         if number(every) and every > 0:
-            last = data["last_ran"].get(role)
+            last, how = last_done(data, role)
             often = "daily" if every == 1 else f"every {every:g} days"
             if last is None:
                 out.append((role, f"runs {often} and no commit names it yet"))
             elif now - last > every * 86400:
-                out.append((role, f"runs {often} and last committed {ago(now - last)}"))
+                out.append((role, f"runs {often} and last {how} {ago(now - last)}"))
     return out
 
 
@@ -617,6 +651,17 @@ def build(data):
         needs.append("**No way to reach you is set up,** so nobody will be told when a decision is needed: "
                      + "; ".join(data["contact"]["errors"]))
     needs += [f"**Not ready:** {line}" for line in data["models"]["errors"]]
+    runner = data["runner"]
+    if runner["state"]["halted"]:
+        needs.append(f"**The runner has stopped** and starts no role: {runner['state']['halted']['why']}. "
+                     f"When you have looked: run.py resume")
+    needs += [f"**The runner cannot start:** {line}" for line in runner["state"]["not_ready"]]
+    needs += [f"**A record of the runner cannot be read,** and it starts nothing until it can: {one_line(line)}. "
+              f"Repair the file, or move it away to begin again with nothing held back and nothing counted"
+              for line in runner["damaged"]]
+    for role, (why, until) in runrecord.held(runner["state"], now).items():
+        needs.append(f"**{role} is held back**" + (f" until {stamp(until)}" if until is not None else "")
+                     + f": {why}. To let it run sooner: run.py resume {role}")
     needs += [f"**A settings file cannot be used:** {line}" for line in data["problems"]]
     if not (data["alerts"] or needs):
         blocks.append(("p", "Nothing is waiting for you."))
@@ -644,7 +689,12 @@ def build(data):
     if not any(direction.values()):
         blocks.append(("p", "The direction file has not been filled in."))
     else:
+        written = one_line(direction["lead_bets_as_written"])
+        turns = (", ".join(direction["lead_bets"]) if direction["lead_bets"] else
+                 f"cannot be read as a list of bet ids, so main bets come first: {written}" if written else
+                 "(not set: main bets first)")
         blocks.append(("ul", [f"**Main bet:** {direction['main'] or '(none named)'}",
+                              f"**Lead sessions go to:** {turns}",
                               f"**Next review due:** {direction['review_due'] or '(not set)'}",
                               f"**Current obstacle:** {direction['obstacle'] or '(not stated)'}"]))
 
@@ -712,14 +762,81 @@ def build(data):
     items.append(line)
     blocks.append(("ul", items))
 
+    blocks.append(("h2", "Runner"))
+    blocks += runner_blocks(data)
+
     blocks.append(("h2", "Who holds each role"))
     election = data["models"]
     if election["errors"]:
         blocks.append(("p", "The election of models is not complete; see Needs you."))
     else:
-        rows = [row + [""] * (5 - len(row)) for row in election["rows"]]
+        rows = [row + [""] * (6 - len(row)) for row in election["rows"]]
         blocks.append(("table", rows[0], rows[1:]))
         blocks += [("p", f"Warning: {line}") for line in election["warnings"]]
+    return blocks
+
+
+def runner_blocks(data):
+    """What the runner did lately and what it is holding back."""
+    now, runner = data["now"], data["runner"]
+    settings, state = runner["settings"] or {}, runner["state"]
+    if not runner["present"] and not runner["runs"]:
+        return [("p", "No runner is set up here: roles are started by hand.")]
+    if runner["settings"] is None:
+        line = "**board/runner.json cannot be read.**"
+    elif runner["damaged"]:
+        line = "The runner **starts nothing**: one of its records cannot be read; see Needs you."
+    elif state["halted"]:
+        line = "The runner has **stopped**; see Needs you."
+    elif settings.get("enabled") is True:
+        line = "The runner is **on**."
+    else:
+        line = "The runner is **off** (\"enabled\" in board/runner.json): roles are started by hand."
+    spent, caps = runner["spent"], settings.get("day") if isinstance(settings.get("day"), dict) else {}
+
+    def of(key):
+        cap = caps.get(key)
+        return f" of {cap:g}" if number(cap) and cap > 0 else ""
+
+    line += (f" In the last 24 hours: {spent['sessions']}{of('sessions')} "
+             f"session{'s' if spent['sessions'] != 1 or of('sessions') else ''}, "
+             f"{spent['minutes']:.0f}{of('minutes')} minutes")
+    if spent["tokens"] or of("tokens"):
+        line += f", {spent['tokens']:,}{of('tokens')} tokens as the tools reported them"
+    blocks = [("p", line + ".")]
+    waits = []
+    for role, entry in sorted(state["roles"].items()):
+        until = entry.get("hold_until")
+        if not entry.get("held") and number(until) and now < until:
+            waits.append(f"{role} waits until {stamp(until)} after a run that got nowhere")
+    for name, entry in sorted(state["launchers"].items()):
+        until = entry.get("hold_until")
+        if number(until) and now < until:
+            waits.append(f"the launcher '{one_line(name)}' waits until {stamp(until)} after reaching a usage limit")
+    if waits:
+        blocks.append(("ul", waits))
+    if runner["runs"]:
+        rows = []
+        for run in reversed(runner["runs"]):
+            outcome = str(run.get("outcome", "?"))
+            if run.get("outside"):
+                outcome += f"; **{run['outside']} outside its lane**"
+            if run.get("own_files_changed"):
+                outcome += "; **changed the harness's own files**"
+            rows.append([str(run.get("ts", "?")), str(run.get("role", "?")) + (" (by hand)" if run.get("by") == "hand"
+                                                                              else ""),
+                         one_line(run.get("model", "")) or "-", outcome,
+                         f"{run['minutes']:g}" if number(run.get("minutes")) else "?",
+                         str(run.get("commits", "?")),
+                         f"{run['tokens']:,}" if number(run.get("tokens")) else "-"])
+        blocks.append(("table", ["Began", "Role", "Model", "Ended", "Minutes", "Commits", "Tokens"], rows))
+        noted = [(run.get("ts", "?"), run.get("role", "?"), note) for run in reversed(runner["runs"])
+                 for note in (run.get("notes") if isinstance(run.get("notes"), list) else [])]
+        if noted:
+            blocks.append(("ul", [f"{one_line(ts)} {one_line(role)}: {one_line(note)}"
+                                  for ts, role, note in noted[:LIST_LIMIT]]))
+    else:
+        blocks.append(("p", "It has started no session yet."))
     return blocks
 
 
@@ -822,10 +939,10 @@ def main(argv=None):
         sys.stdout.write(page)
     else:
         target = Path(args.out) if args.out else harness / "board" / "STATUS.md"
-        target.write_text(page, encoding="utf-8")
+        target.write_bytes(textio.encoded(page))
         print(f"wrote {target}")
     if args.html:
-        Path(args.html).write_text(to_html(blocks), encoding="utf-8")
+        Path(args.html).write_bytes(textio.encoded(to_html(blocks)))
         print(f"wrote {args.html}")
     return 0
 
