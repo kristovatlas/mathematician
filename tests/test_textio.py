@@ -164,6 +164,53 @@ class WriteWholeTest(unittest.TestCase):
                 textio.write_whole(self.path, b"never", beside)
         self.assertEqual(self.path.read_bytes(), b"new")
 
+    def test_positive_control_a_file_that_cannot_be_looked_at_is_not_taken_for_one_that_is_not_there(self):
+        self.path.write_bytes(b"old")
+        os.chmod(self.path, 0o600)
+        real = os.lstat
+
+        def fails(target, *args, **kwargs):
+            if os.fspath(target) == os.fspath(self.path):
+                raise OSError(errno.EIO, "Input/output error", os.fspath(target))
+            return real(target, *args, **kwargs)
+
+        with mock.patch.object(textio.os, "lstat", fails):
+            with self.assertRaises(OSError) as raised:
+                textio.write_whole(self.path, b"new")
+        self.assertEqual(raised.exception.errno, errno.EIO)
+        # with the umask of this test a file made anew would be open to all: it is the old one, as it was
+        self.assertEqual((self.path.read_bytes(), self.mode()), (b"old", 0o600))
+        self.assertEqual(self.left(), ["page.md"])
+        fresh = self.folder / "fresh.md"                    # the control: one that is not there is made
+        textio.write_whole(fresh, b"new")
+        self.assertEqual((fresh.read_bytes(), self.mode(fresh)), (b"new", 0o644))
+
+    def test_positive_control_a_group_that_cannot_be_kept_stops_the_write(self):
+        self.path.write_bytes(b"old")
+        os.chmod(self.path, 0o640)
+        real = os.lstat
+        asked = []
+
+        def of_another_group(target, *args, **kwargs):
+            info = real(target, *args, **kwargs)
+            if os.fspath(target) == os.fspath(self.path):
+                return os.stat_result(tuple(info[:5]) + (info.st_gid + 1,) + tuple(info[6:10]))
+            return info
+
+        def not_ours_to_give(target, owner, group, *args, **kwargs):
+            asked.append(group)
+            raise PermissionError(errno.EPERM, "Operation not permitted", os.fspath(target))
+
+        with mock.patch.object(textio.os, "lstat", of_another_group), \
+                mock.patch.object(textio.os, "chown", not_ours_to_give):
+            with self.assertRaises(OSError) as raised:
+                textio.write_whole(self.path, b"new")
+        self.assertEqual(len(asked), 1)                     # it was tried, and the write did not go on without it
+        self.assertEqual(raised.exception.errno, errno.EPERM)
+        self.assertIn("group", str(raised.exception))
+        self.assertEqual((self.path.read_bytes(), self.mode()), (b"old", 0o640))
+        self.assertEqual(self.left(), ["page.md"])
+
     def test_text_that_utf8_cannot_write_is_written_as_its_escape(self):
         self.assertEqual(textio.encoded("a\udcfeb é"), b"a\\udcfeb \xc3\xa9")
 

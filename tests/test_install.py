@@ -58,9 +58,10 @@ class InstallTest(unittest.TestCase):
         self.assertNotIn("incomplete", record)
         self.assertNotIn("replacing", record)
         self.assertEqual(record["harness"], "mathematician")
-        self.assertEqual(sorted(record["files"]),
-                         sorted(p.relative_to(self.dest).as_posix() for name in ("roles", "tools")
-                                for p in (self.dest / name).rglob("*") if p.is_file()))
+        self.assertEqual(sorted(record["files"]),           # and the one file under board/ that is the harness's own
+                         sorted([p.relative_to(self.dest).as_posix() for name in ("roles", "tools")
+                                 for p in (self.dest / name).rglob("*") if p.is_file()]
+                                + ["board/metrics/.gitignore"]))
 
         (self.dest / "board" / "GOAL.md").write_text("our goal\n")
         created, kept, _, _ = install.install(self.dest)
@@ -453,6 +454,35 @@ class InstallTest(unittest.TestCase):
                 self.assertIn("Who pays for a session is set in each model's own tool, not here", said)
                 self.assertIn("Setting that up is your responsibility; the harness does not look at it and "
                               "does not warn about it", said)
+
+    def test_positive_control_a_projects_own_rules_in_the_harness_ignore_file_are_not_lost(self):
+        install.install(self.dest)
+        ours = self.dest / "board" / "metrics" / ".gitignore"
+        template = (ROOT / "board" / "metrics" / ".gitignore").read_bytes()
+        self.assertEqual(ours.read_bytes(), template)
+        install.install(self.dest)                          # as an install left it: written again, nothing said
+        ours.write_bytes(template + b"private-*.csv\n")     # a rule of the project's own, in the harness's file
+        said = self.refused(self.dest)
+        for part in ("board/metrics/.gitignore", "board/.gitignore", "--replace-changed", "Nothing was changed"):
+            self.assertIn(part, said)
+        self.assertIn(b"private-*.csv", ours.read_bytes())
+        done = self.tool(str(self.dest), "--replace-changed")
+        self.assertNotIn("no install of this harness wrote", done.stderr)
+        self.assertIn("roles and tools replaced", done.stdout)
+        self.assertEqual(ours.read_bytes(), template)
+        # what an earlier install wrote, with other lines than this one writes, is the harness's own: replaced
+        record = json.loads((self.dest / "SOURCE.json").read_text())
+        self.assertEqual(record["files"]["board/metrics/.gitignore"], install.fingerprint(ours))
+        ours.write_bytes(b"# as an earlier version of the harness wrote it\nruns.jsonl\n")
+        record["files"]["board/metrics/.gitignore"] = install.fingerprint(ours)
+        (self.dest / "SOURCE.json").write_text(json.dumps(record))
+        install.install(self.dest)
+        self.assertEqual(ours.read_bytes(), template)
+        # and a project's own file there, where no install was made yet, is not replaced either
+        other = self.project / "second"
+        (other / "board" / "metrics").mkdir(parents=True)
+        (other / "board" / "metrics" / ".gitignore").write_text("private-*.csv\n")
+        self.assertIn("board/metrics/.gitignore", self.refused(other))
 
     def test_the_guard_settings_that_are_installed_can_be_used_as_they_are(self):
         install.install(self.dest)
