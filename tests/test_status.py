@@ -262,6 +262,24 @@ class PageTest(Base):
         self.assertIn("Théorème ∀x∃y is false", (self.board / "STATUS.md").read_text(encoding="utf-8"))
 
 
+class LinkedPathTest(Base):
+    def test_positive_control_a_harness_reached_through_a_link_gets_the_same_page(self):
+        """The paths on the page are held against the repository's top, which git names without links."""
+        folder = self.add_bet()
+        self.log(folder, "one")
+        self.commit("a session", "lead")
+        link = Path(self.tmp.name) / "by-another-name"
+        try:
+            os.symlink(self.repo, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("no links here")
+        direct = status.to_markdown(status.build(status.gather(self.harness, now=self.clock + 60, days=7)))
+        linked = status.to_markdown(status.build(status.gather(link / self.harness.relative_to(self.repo),
+                                                               now=self.clock + 60, days=7)))
+        self.assertIn("b1", direct)
+        self.assertEqual(linked, direct)
+
+
 class SinceTest(Base):
     def since(self, **kwargs):
         page = self.page(**kwargs)
