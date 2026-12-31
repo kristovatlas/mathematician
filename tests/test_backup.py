@@ -1740,8 +1740,17 @@ class ThirdReviewTest(PushBase):
                 self.assertNotIn(name, said)
                 self.assertEqual(self.calls(), [])
                 self.assertTrue(self.state()["not_ready"])
-        for name in ("main", "topic/part", "a.b", "fix-1", "a@b"):
+        for name in ("main", "topic/part", "a.b", "fix-1", "a@b", "\u00e9tat"):
             self.assertEqual(backup.problems({"remote": "backup", "branch": name})[0], [], name)
+        # and git is asked the same whatever this locale can encode: the name goes to it as it is written
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import backup; "
+                "print(backup.problems({'remote': 'backup', 'branch': '\\u00e9tat'}), "
+                "backup.fits('branch', 'a\\udcfeb'), backup.fits('branch', 'a//b'), "
+                "backup.fits('branch', '\\u00e9//b'))")       # the last: not ASCII, and no name git would take
+        plain = dict(os.environ, LC_ALL="C", PYTHONUTF8="0", PYTHONIOENCODING="ascii:backslashreplace")
+        done = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT / "tools")], capture_output=True, text=True,
+                              env=plain, timeout=120)
+        self.assertEqual(done.stdout.strip(), "([], []) False False False", done.stderr)
 
     # ---- the page
 

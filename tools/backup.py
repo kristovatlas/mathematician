@@ -149,9 +149,14 @@ def a_branch(value):
     if value.startswith(("-", "/")) or value.endswith(("/", ".lock")) or NO_BRANCH_HAS.search(value):
         return False
     try:
-        asked = subprocess.run(["git", "check-ref-format", f"refs/heads/{value}"], stdin=subprocess.DEVNULL,
+        # as bytes: the name is put to git as it is written, whatever this locale can encode
+        name = f"refs/heads/{value}".encode("utf-8")
+    except UnicodeError:
+        return False                    # half of a character pair: no name that can be written
+    try:
+        asked = subprocess.run(["git", "check-ref-format", name], stdin=subprocess.DEVNULL,
                                capture_output=True, timeout=30, env=environment())
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return True                     # git cannot be asked here; the rougher rule above is what there is
     return asked.returncode == 0
 

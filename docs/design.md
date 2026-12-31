@@ -506,6 +506,19 @@ What is checked, and how far to trust it.
   change too: either way the runner stops until `resume`.
 - Git is told to push no repository that this one holds inside it. A
   project that keeps work in such a repository backs it up itself.
+- Where the locale cannot encode the name of a branch, git cannot be
+  started with that name, and a working tree on such a branch is not
+  pushed. What is said about it is poor: with no branch in the setting
+  a pass prints that the push could not be tried and puts no failure
+  on record; with the branch in the setting, the failure on record
+  says that the working tree is on another branch; and `run.py check`
+  ends in a traceback. This was tried with a name that is not ASCII
+  under an ASCII-only locale with Python's UTF-8 mode switched off by
+  hand. Python switches that mode on by itself in the C and POSIX
+  locales, so it takes that, or another locale that is not UTF-8,
+  which was not tried. It was so before the setting was checked
+  against git's own rule for names; that check does not depend on the
+  locale.
 - The remote is asked where its branch is at each address a push goes
   to, by that address. Settings that git keeps under the remote's name,
   other than its addresses, do not apply to that question, so an address
