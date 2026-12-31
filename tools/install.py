@@ -8,9 +8,15 @@
 
 Installing copies roles/ and tools/ into DEST, replacing what a previous
 install put there, and creates DEST/board/ from the templates. A file that
-already exists under DEST/board/ is left as it is, with two exceptions
+already exists under DEST/board/ is left as it is, with three exceptions
 named below: the board belongs to the project. A template that is missing
 is put back.
+
+DEST/board/metrics/.gitignore is the first exception. It is the harness's
+own and is written again every time, because it names the records that
+the tools of this version keep on the machine and that git must leave
+alone. An update would otherwise leave the records of a newer tool open to
+a commit. DEST/board/.gitignore is the project's, and is left as it is.
 
 DEST/SOURCE.json records that this harness was installed, from which
 commit, and every file the install put in roles/ and tools/ with a
@@ -69,6 +75,7 @@ import notify  # noqa: E402
 SOURCE = Path(__file__).resolve().parent.parent
 SKIP = shutil.ignore_patterns("__pycache__", "*.pyc")
 COPIED = ("roles", "tools")
+OURS = ("metrics/.gitignore",)       # under board/ and the harness's own all the same: written again every time
 NAME, FORMAT = "mathematician", 2    # what an install record says it is, and the version of its layout
 
 
@@ -277,13 +284,13 @@ def install(dest, replace_changed=False):
         target = dest / "board" / template.relative_to(SOURCE / "board")
         if template.is_dir():
             target.mkdir(parents=True, exist_ok=True)
-        elif target.exists():
+        elif target.exists() and inside not in OURS:
             kept += 1
         else:
+            created += not target.exists()
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(template, target)
             writable(target)
-            created += 1
     (dest / "SOURCE.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return created, kept, commit, dirty
 
