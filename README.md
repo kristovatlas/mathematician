@@ -97,9 +97,24 @@ months; treat this as a starting point and update it.
 None of this is applied for you: the install takes the models you name
 and reports `NOT READY` until every role has one. `models.py check` warns
 when a role that checks the lead runs on the lead's model, or on one that
-appears to be of the same family. It takes the family to be the first
-word of a model's name; where that is wrong, say it with
-`models.py set --family ROLE=NAME`.
+appears to be of the same family, and when the two can come to that on a
+profile, such as the fallback the runner turns to by itself.
+
+The family of a model is guessed from its name, and the table of roles
+shows a guess with a `?` after it. The guess knows a few well-known
+product names, a short list in `tools/models.py` that will age; for any
+other name it is the first run of letters in the name. Where a guess is
+wrong, record the family:
+
+    python3 harness/tools/models.py set --family MODEL=NAME
+
+A role's name in place of `MODEL` stands for the model that role runs on,
+and an empty `NAME` takes the record away. A family belongs to the model,
+whichever roles run on it, and is kept under `"families"` in
+`board/models.json`. Two models are taken to be of different families
+only when a family is recorded for both, or when the guesses from their
+names differ too: one record beside one guess does not show a difference,
+so record both.
 
 ## Requirements
 
@@ -139,7 +154,9 @@ In the example `lead-model` does the mathematics and `checker-model` holds
 every other role, including the ones that check the lead. Any role can be
 given its own model. The install warns when a role that checks the lead
 runs on the lead's own model, or on one that appears to be of the same
-family; see [Recommended models](#recommended-models).
+family; see [Recommended models](#recommended-models). The table it
+prints shows `lead?` and `checker?` as the families here: guesses, from
+the first letters of two names that are placeholders.
 
 The election is kept in `harness/board/models.json`, which only the human
 may change. A role can have named profiles there, for example a costly

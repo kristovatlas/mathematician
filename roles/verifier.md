@@ -5,8 +5,11 @@ page lists it as due.
 **Should run on a model of a different family from the lead's.** Errors
 that two models of one family share are the ones neither will catch.
 `python3 ./tools/models.py show` prints who holds each role and the family
-each model is taken to belong to; if you are on the lead's model, or of
-its family, say so in every verdict.
+each model is taken to belong to, with a `?` where the family is a guess
+from the model's name, and below the table a warning for every way you
+and the lead can come to run on one model or one family, profiles
+included. If you are on the lead's model, or of its family, say so in
+every verdict.
 **May write:** new lines in `board/LEDGER.md`; your check scripts and
 review notes under `board/checks/`, where the lead cannot change them; new
 notes in `board/inbox/`. It moves the `verify-` requests it has answered

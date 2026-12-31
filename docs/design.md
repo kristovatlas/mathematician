@@ -44,8 +44,12 @@ lead should run on a model of a different family from the lead's, because
 two runs of one model, and two models of one family, tend to share their
 mistakes. That matters most for the verifier, which also has to be strong
 enough at the mathematics to find a real flaw. A script can warn about
-the family, from the model's name; it cannot judge the strength. When a better model appears, the
-human changes one line; nothing else in the harness refers to a model.
+the family, which it guesses from the model's name unless the human has
+recorded it; it cannot judge the strength. The family is recorded for
+the model and not for the role, so that it cannot stay behind when a
+role is given another model, and one record beside one guess is not
+taken to show a difference. When a better model appears, the human
+changes one line; nothing else in the harness refers to a model.
 
 **A script where a script will do.** Whether a bet is open, which role is
 due, who wrote which file and whether the disk is full are all worked out
