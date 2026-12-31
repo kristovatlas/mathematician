@@ -255,9 +255,9 @@ def runs_mark(harness, upto=None):
     digest, size = hashlib.sha256(), 0
     try:
         with open(runs_path(harness), "rb") as handle:
-            while upto is None or size < upto:
+            while True:
                 block = handle.read(READ_BYTES if upto is None else min(READ_BYTES, upto - size))
-                if not block:
+                if not block:               # the end of the record, or of the part that was asked for
                     break
                 digest.update(block)
                 size += len(block)
