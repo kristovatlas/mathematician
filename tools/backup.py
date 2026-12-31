@@ -548,10 +548,6 @@ def push_now(harness, push, now=None, force_try=False, seconds=None):
     git or the remote does."""
     now = time.time() if now is None else now
     state = runrecord.read_state(harness)
-    if state["unreadable"]:
-        # It may hold the destination that pushes are held to, and read as it is it says that nothing is
-        # held. Nothing can be kept in it either: this is said every time, and no remote is contacted.
-        return "failed", NO_STATE
     remote, branch, top, urls = named(push, "remote"), "", None, None
     if remote:
         try:                            # read once: these are held against the fingerprint, and the push
@@ -568,7 +564,10 @@ def push_now(harness, push, now=None, force_try=False, seconds=None):
     if not wanted(push):
         return "off", None
     if why:
-        return "failed", why            # and not put on record: the state is the runner's while it is at work
+        # A state that cannot be read may hold the destination that pushes are held to, and a state without
+        # one while a runner is at work is not that runner's. Neither is written in: this is said every
+        # time, and no remote is contacted.
+        return "failed", why
 
     def failed(why):
         # the branch on record stays the one that the last push that worked was of
