@@ -16,7 +16,10 @@ DEST/board/metrics/.gitignore is the first exception. It is the harness's
 own and is written again every time, because it names the records that
 the tools of this version keep on the machine and that git must leave
 alone. An update would otherwise leave the records of a newer tool open to
-a commit. DEST/board/.gitignore is the project's, and is left as it is.
+a commit. If it holds lines that no install wrote, the install stops and
+changes nothing, unless --replace-changed is given: writing it again would
+lose them. DEST/board/.gitignore is the project's, is left as it is, and
+is where rules of your own go.
 
 DEST/SOURCE.json records that this harness was installed, from which
 commit, and every file the install put in roles/ and tools/ with a
@@ -99,8 +102,11 @@ def fingerprint(path):
 
 
 def incoming():
-    """{path: fingerprint} of every file an install puts in roles/ and tools/."""
-    return {path: fingerprint(full) for name in COPIED for path, full in source_files(name).items()}
+    """{path: fingerprint} of every file an install puts in roles/ and
+    tools/, and of the files under board/ that it writes again each time."""
+    found = {path: fingerprint(full) for name in COPIED for path, full in source_files(name).items()}
+    found.update({f"board/{inside}": fingerprint(SOURCE / "board" / inside) for inside in OURS})
+    return found
 
 
 def install_record(dest):
@@ -224,6 +230,23 @@ def preflight(dest, replace_changed=False):
         if target.is_symlink() or (target.exists() and target.is_dir() != template.is_dir()):
             raise SystemExit(f"{target} is a link, or a file where a directory belongs (or the reverse); "
                              f"nothing was changed")
+    # The harness's own files under board/ are written again by every install. One that holds what no install
+    # wrote would lose it, and with a file of rules for git that is a project's files no longer being ignored.
+    known, fresh, own = earlier_files(record) if record is not None else {}, incoming(), []
+    for inside in OURS:
+        target = dest / "board" / inside
+        if target.is_file():
+            try:
+                now = fingerprint(target)
+            except OSError as exc:
+                raise SystemExit(f"{target} cannot be read ({exc.strerror}); nothing was changed")
+            if now != fresh[f"board/{inside}"] and now not in known.get(f"board/{inside}", ()):
+                own.append(f"board/{inside}")
+    if own and not replace_changed:
+        raise SystemExit(f"{dest}: the install writes these files again, and they hold lines that no install of "
+                         f"this harness wrote: {', '.join(own)}. Rules of your own for git go in "
+                         f"board/.gitignore, which is yours and is left as it is. Move them there, then run "
+                         f"again with --replace-changed. Nothing was changed.")
     if (dest / "board").is_dir():
         # against the roles that are about to be installed: DEST may hold no table of its own yet
         try:
@@ -380,7 +403,8 @@ def main(argv=None):
     parser.add_argument("--notify-to", metavar="VALUE",
                         help="ntfy: a file holding the topic; command: the command; file: the file")
     parser.add_argument("--replace-changed", action="store_true",
-                        help="replace installed roles and tools even where they were changed after the install")
+                        help="replace installed roles and tools, and the harness's own files under board/, "
+                             "even where they were changed after the install")
     args = parser.parse_args(argv)
     chosen = (args.default_model, args.model, args.effort)
     if args.verify:

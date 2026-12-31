@@ -383,15 +383,32 @@ What is checked, and how far to trust it.
   when they end, so the first run found that ended before that hour ends
   the reading. A clock set back by more than an hour during a day can
   therefore leave earlier runs of that day uncounted.
-- A lane check that could not be finished stops the runner, and no
-  session is started when how the files stand could not be recorded
-  first. What "could not be finished" covers is the errors the check
-  knows of: an unreadable directory, git failing, a file that cannot be
-  read.
-- The runner starts nothing while git does not ignore its records and the
-  directory that holds what sessions printed. It asks git about three
-  paths. A rule of the project that takes some other record of the tools
-  out of the ignored files is not noticed.
+- A lane check that could not be finished stops the runner. No session
+  is started when how the files stand could not be recorded first, or
+  when git does not name the commit and the branch the session would
+  begin at. What "could not be finished" covers is the errors the check
+  knows of: a directory or a file that cannot be read, and git failing.
+  A file that cannot be read is not a finding among others: nobody can
+  tell what is in it, before a session or after. For git, a test lets
+  each call that a pass makes through the check fail once, with exit
+  status 128, in one scenario, and holds that the session then was not
+  started, or the runner stopped, or what the session did was reported
+  all the same. A call that only another scenario makes was not tried,
+  and neither was a git that ends with status 0 and a wrong answer.
+- The guard and the status page still read a git that fails as "nothing
+  there": they report, and hold nothing back.
+- The runner starts nothing while git does not ignore its records and
+  the two files that every session leaves: what it was told and what it
+  printed. A pass asks git about the record of runs, the runner's state
+  and two names that stand for those two files; with the lock held, and
+  before either file is written, it asks again about the two by their
+  real names. A rule of the project that takes some other record of the
+  tools out of the ignored files is not noticed.
+- The install does not write the harness's own `board/metrics/.gitignore`
+  again when it holds lines that no install wrote. It knows what an
+  install wrote from the record of the install, so a file that an
+  install made before that record named it, and that was changed since,
+  is taken for the project's own.
 - With messages set to carry no detail, the runner's own messages hold
   the names of roles, counts and times. A launcher's name is text of the
   project and is sent only with detail.

@@ -510,6 +510,32 @@ class HiddenTest(Project):
             done = self.check("--role", "verifier")
             self.assertEqual(done.returncode, 1, done.stdout)
             self.assertIn("board/GOAL.md: it cannot be read", done.stdout)
+            # and that is no finding among others: the check has not seen everything, and says so
+            self.assertIn("NOT CHECKED: 1 file cannot be read, so what is in it cannot be checked: "
+                          "harness/board/GOAL.md", done.stdout)
+
+    def test_positive_control_no_session_begins_on_a_file_that_cannot_be_read(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read everything")
+        closed = self.path("board/checks/closed.md")
+        closed.write_text("what is in here?\n")
+        closed.chmod(0)
+        record = self.path("board/metrics/session-verifier.json")
+        done = self.check("--role", "verifier", "--begin")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("NOT CHECKED: 1 file cannot be read, so what is in it cannot be checked: "
+                      "harness/board/checks/closed.md", done.stdout)
+        self.assertFalse(record.exists())                   # nothing to hold the session against was written
+        closed.chmod(0o600)
+        closed.unlink()
+        # a record that a tool keeps on this machine is nobody's work: one that cannot be read stops nothing
+        local = self.path("board/metrics/guard.jsonl")
+        local.write_text("{}\n")
+        local.chmod(0)
+        self.addCleanup(local.chmod, 0o600)
+        done = self.check("--role", "verifier", "--begin")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(record.exists())
 
     def test_positive_control_staged_and_then_put_back_is_still_seen(self):
         direction = self.path("board/DIRECTION.md")

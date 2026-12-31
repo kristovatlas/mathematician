@@ -31,14 +31,17 @@ def write_whole(path, data, beside=None):
     another file system. It is made readable by its owner only, and then
     given the permissions and the group that `path` had, if `path` was an
     ordinary file: replacing a file must not open it to others, or close
-    it to those who could read it. A link at `path` is replaced by the
-    file, and what it pointed at is left alone. Raises OSError."""
+    it to those who could read it. So nothing is replaced when it cannot
+    be told what `path` had, or when its group cannot be given to the new
+    file: the old permissions under another group would let that group
+    read it. A link at `path` is replaced by the file, and what it pointed
+    at is left alone. Raises OSError."""
     path = os.fspath(path)
     try:
         had = os.lstat(path)
         had = had if stat.S_ISREG(had.st_mode) else None
-    except OSError:
-        had = None
+    except FileNotFoundError:
+        had = None                      # and no other error: a file that could not be looked at is still there
     folder, name = os.path.split(path)
     last = os.path.join(folder, f"{name}.{os.getpid()}.tmp")
     places = ([os.fspath(beside)] if beside is not None else []) + [last]
@@ -59,8 +62,9 @@ def write_whole(path, data, beside=None):
                 if hasattr(os, "chown") and os.stat(place).st_gid != had.st_gid:
                     try:
                         os.chown(place, -1, had.st_gid)
-                    except OSError:
-                        pass            # not ours to give: the file keeps this process's group
+                    except OSError as exc:
+                        raise OSError(exc.errno or errno.EPERM, "the file's group could not be given to the "
+                                      "file that would replace it, so it was left as it is", path) from exc
                 os.chmod(place, stat.S_IMODE(had.st_mode))
             os.replace(place, path)
             return
