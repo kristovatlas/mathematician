@@ -270,7 +270,7 @@ def write_page(harness, page):
     beside = Path(harness) / "board" / "metrics" / f"status-page.{os.getpid()}.tmp"
     beside.parent.mkdir(parents=True, exist_ok=True)
     try:
-        beside.write_text(page, encoding="utf-8")
+        beside.write_bytes(textio.encoded(page))
         os.replace(beside, target)
     except OSError:
         try:
@@ -279,7 +279,7 @@ def write_page(harness, page):
             pass
         if target.is_symlink():
             raise
-        target.write_text(page, encoding="utf-8")       # the two are on different file systems: write in place
+        target.write_bytes(textio.encoded(page))        # the two are on different file systems: write in place
     return target
 
 
@@ -440,7 +440,7 @@ def gather(harness, now=None, days=None):
     table = read_json(harness / "roles" / "permissions.json")
     data["roles"] = table if isinstance(table, dict) else {}
     data["last_ran"] = repo.role_commits() if repo.top else {}
-    runs = runrecord.records(harness)
+    runs = runrecord.records(harness, now)
     settings = read_json(board / "runner.json")
     runner_state = runrecord.read_state(harness)
     # None when the settings cannot be read: what is on record about the push is then shown as it stands
@@ -449,7 +449,7 @@ def gather(harness, now=None, days=None):
                       "present": (board / "runner.json").exists(),
                       "state": runner_state, "runs": runs[-RUNS_SHOWN:],
                       "backup": backup.standing(harness, pushes, runner_state),
-                      "damaged": runrecord.damage(harness),
+                      "damaged": runrecord.damage(harness, now),
                       "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
     inbox = board / "inbox"
@@ -1002,12 +1002,12 @@ def main(argv=None):
     else:
         if args.out:
             target = Path(args.out)
-            target.write_text(page, encoding="utf-8")
+            target.write_bytes(textio.encoded(page))
         else:
             target = write_page(harness, page)
         print(f"wrote {target}")
     if args.html:
-        Path(args.html).write_text(to_html(blocks), encoding="utf-8")
+        Path(args.html).write_bytes(textio.encoded(to_html(blocks)))
         print(f"wrote {args.html}")
     return 0
 

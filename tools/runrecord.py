@@ -18,6 +18,7 @@ runner starts nothing while a record cannot be read.
 
 Standard library only.
 """
+import hashlib
 import json
 import os
 import sys
@@ -33,8 +34,10 @@ except ImportError:                 # no file locks on this system: two writers 
     fcntl = None
 
 DAY = 86400
-READ_BYTES = 2**20
-LINE_BYTES = 2**16                  # no run is written in a longer line: the reader goes by the last megabyte
+READ_BYTES = 2**20                  # the record of runs is read from its end, this much at a time
+MOST_BYTES = 2**28                  # and no further back than this: a day of runs is far smaller
+SLACK = 3600                        # how far a clock that was set may have put the end of a run out of order
+LINE_BYTES = 2**16                  # no run is written in a longer line
 LARGEST = 1e11                      # as a time, the year 5138; as a count, more than anything here counts
 SESSIONS_DIR = "metrics/sessions"   # inside the board: the default place for what sessions printed
 BY_HAND = "held back by hand"
@@ -153,52 +156,131 @@ def change_state(harness, change):
     return state
 
 
-def read_runs(harness):
-    """(the runs on record, oldest first: the last megabyte of them;
-    what is wrong with the record, or None)."""
+def as_run(line):
+    """The run that one line of the record holds, or None."""
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(entry, dict) and isinstance(entry.get("role"), str) and number(entry.get("start")):
+        return entry
+    return None
+
+
+def ended(entry):
+    start = entry["start"]
+    minutes = entry["minutes"] if number(entry.get("minutes")) and entry["minutes"] > 0 else 0.0
+    return entry["end"] if number(entry.get("end")) and entry["end"] >= start else start + minutes * 60
+
+
+def reaches_back(data, since):
+    """Does this end of the record begin with a run that ended before
+    `since`? Runs are written when they end, one after the other, so
+    everything before such a run ended earlier still."""
+    cut = data.find(b"\n")              # the first line is cut somewhere in its middle
+    while cut != -1:
+        end = data.find(b"\n", cut + 1)
+        if end == -1:
+            return False
+        entry = as_run(data[cut + 1:end].decode("utf-8", "replace")) if end - cut <= LINE_BYTES * 4 else None
+        if entry is not None:
+            return ended(entry) < since
+        cut = end                       # not a run: the next line may be one
+    return False
+
+
+def read_runs(harness, now=None):
+    """(the runs on record, oldest first; what is wrong with the record,
+    or None). The record is read from its end: its last megabyte, and
+    further back until the 24 hours before `now` are all there, because
+    the day's allowance is counted from what is returned here."""
     path = runs_path(harness)
+    since = (time.time() if now is None else now) - DAY - SLACK
     try:
         with open(path, "rb") as handle:
             handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            handle.seek(max(0, size - READ_BYTES))
-            lines = handle.read().decode("utf-8", "replace").splitlines()
+            size = start = handle.tell()
+            data = b""
+            while start > 0:
+                step = min(READ_BYTES, start)
+                start -= step
+                handle.seek(start)
+                data = handle.read(step) + data
+                if reaches_back(data, since) or size - start >= MOST_BYTES:
+                    break
     except FileNotFoundError:
         return [], None
     except OSError as exc:
         return [], f"{path} cannot be read: {exc}"
+    whole = start == 0 or reaches_back(data, since)
+    lines = data.decode("utf-8", "replace").splitlines()
     found, bad, long = [], 0, 0
-    if size > READ_BYTES:
+    if start > 0:
         long += len(lines[0]) > LINE_BYTES if lines else 0
         lines = lines[1:]               # the first of them is cut somewhere in its middle
     for line in lines:
         if not line.strip():
             continue
         long += len(line) > LINE_BYTES
-        try:
-            entry = json.loads(line)
-        except (ValueError, RecursionError):
-            entry = None
-        if isinstance(entry, dict) and isinstance(entry.get("role"), str) and number(entry.get("start")):
+        entry = as_run(line)
+        if entry is not None:
             found.append(entry)
         else:
             bad += 1
     problem = f"{path}: {bad} line{'s' if bad != 1 else ''} cannot be read as a run" if bad else None
-    if problem is None and (long or (size > READ_BYTES and not found)):
-        # a line that long pushes the runs before it out of what is read: the day would count as empty
+    if problem is None and long:
         problem = f"{path}: it holds a line too long for a run, so the runs before it cannot be counted"
+    if problem is None and not whole:
+        # what was read does not hold the whole day: counted as it is, the day would look emptier than it was
+        problem = (f"{path}: its last {MOST_BYTES / 2**20:g} megabytes do not reach back 24 hours, so the runs "
+                   f"before it cannot be counted")
     return found, problem
 
 
-def records(harness):
+def records(harness, now=None):
     """The runs that can be read. For showing them; the runner uses read_runs."""
-    return read_runs(harness)[0]
+    return read_runs(harness, now)[0]
 
 
-def damage(harness):
+def damage(harness, now=None):
     """What is wrong with the runner's records, one line each. While this
     is not empty the runner starts nothing."""
-    return [problem for problem in (read_state(harness)["unreadable"], read_runs(harness)[1]) if problem]
+    return [problem for problem in (read_state(harness)["unreadable"], read_runs(harness, now)[1]) if problem]
+
+
+def runs_mark(harness, upto=None):
+    """How the record of runs stands: its size and a fingerprint of its
+    content, or of its first `upto` bytes. None when there is no record.
+    Raises OSError if it is there and cannot be read."""
+    digest, size = hashlib.sha256(), 0
+    try:
+        with open(runs_path(harness), "rb") as handle:
+            while upto is None or size < upto:
+                block = handle.read(READ_BYTES if upto is None else min(READ_BYTES, upto - size))
+                if not block:
+                    break
+                digest.update(block)
+                size += len(block)
+    except FileNotFoundError:
+        return None
+    return {"size": size, "sha256": digest.hexdigest()}
+
+
+def runs_lost(harness, before):
+    """What became of the record of runs since `before` was taken with
+    runs_mark, if runs that were in it then are not in it now: a few
+    words, or None. A record that only grew has lost nothing. Raises
+    OSError if the record cannot be read."""
+    if before is None or not before["size"]:
+        return None                     # there was no run on record to lose
+    now = runs_mark(harness, upto=before["size"])
+    if now is None:
+        return "was removed"
+    if now["size"] < before["size"]:
+        return "was cut short"
+    if now["sha256"] != before["sha256"]:
+        return "was replaced or changed"
+    return None
 
 
 def append(harness, entry):
@@ -224,8 +306,7 @@ def spent(runs, now, role=None):
         start = entry["start"]
         if start > now or (role is not None and entry["role"] != role):
             continue
-        minutes = entry["minutes"] if number(entry.get("minutes")) and entry["minutes"] > 0 else 0.0
-        end = entry["end"] if number(entry.get("end")) and entry["end"] >= start else start + minutes * 60
+        end = ended(entry)
         if start > since:
             total["sessions"] += 1
         total["minutes"] += max(0.0, min(end, now) - max(start, since)) / 60

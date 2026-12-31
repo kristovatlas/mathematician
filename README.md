@@ -285,6 +285,10 @@ first, say, while you still start the lead yourself.
     python3 harness/tools/run.py stop lead       hold one role back until "resume lead"
     python3 harness/tools/run.py resume
 
+`start` runs a role whether or not it is due. The lead is the exception:
+it is started only while a bet is open, because its instructions are to
+work one open bet.
+
 A hold you make with `stop` is yours: no session that ends meanwhile lifts
 it. A hold on one role is lifted by `resume` with that role's name and by
 nothing else; plain `resume` starts the runner again and says which roles
@@ -433,7 +437,12 @@ branch's own commits and the next pull request shows only what is new.
 ### Updating, and checking an install
 
 To update, run `install.py` again. It replaces `roles/` and `tools/` and
-never touches a file that exists under `board/`. It replaces only what an
+leaves a file that exists under `board/` as it is. The one file there
+that it writes again is `board/metrics/.gitignore`, the harness's own
+list of the records its tools keep on the machine: without it an update
+would leave the records of a newer tool, and what sessions printed, open
+to a commit. The runner starts nothing while git does not ignore them,
+and nothing in a repository that has no commit yet. It replaces only what an
 install put there: if those two directories hold a file that its record
 does not name, it stops and names the file. If an installed prompt or tool
 was changed since, it stops as well, until you run it with

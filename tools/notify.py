@@ -407,7 +407,7 @@ def waiting(harness, now=None):
         found.append(("runner:halted", "stopped runner", f"the runner has stopped: {runner['halted']['why']}"))
     if runner["not_ready"]:
         found.append(("runner:not-ready", "setting to repair", f"the runner cannot start: {runner['not_ready'][0]}"))
-    for line in runrecord.damage(harness)[:1]:
+    for line in runrecord.damage(harness, now)[:1]:
         found.append(("runner:damaged", "record to repair", f"the runner starts nothing: {line}"))
     pushes = runner.get("push") or {}
     if runrecord.number(pushes.get("failed_ts")):

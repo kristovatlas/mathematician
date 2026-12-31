@@ -390,9 +390,34 @@ What is checked, and how far to trust it.
   during a session, which a command that clears untracked files brings
   about: the runner finds its own mark gone when the session ends, stops,
   and says that stops, holds and the day's counts may be gone with it.
-  Removed between sessions, or changed into something that still reads
-  well, they are not missed. A stop or a hold written into the state by
-  hand in a form the runner does not write is not read as one.
+  The record of runs is also compared with how it stood when the session
+  began, by size and by a fingerprint of what it held: removed, cut short
+  or changed, the runner stops. Removed or changed between sessions, the
+  records are not missed, and neither is a state changed during a session
+  into something that still reads well and keeps the mark. A stop or a
+  hold written into the state by hand in a form the runner does not write
+  is not read as one.
+- The day's allowance is counted from the record of runs, read back from
+  its end until it holds 24 hours and one hour more. Runs are written
+  when they end, so the first run found that ended before that hour ends
+  the reading. A clock set back by more than an hour during a day can
+  therefore leave earlier runs of that day uncounted.
+- A lane check that could not be finished stops the runner, and no
+  session is started when how the files stand could not be recorded
+  first. What "could not be finished" covers is the errors the check
+  knows of: an unreadable directory, git failing, a file that cannot be
+  read.
+- The runner starts nothing while git does not ignore its records and the
+  directory that holds what sessions printed. It asks git about three
+  paths. A rule of the project that takes some other record of the tools
+  out of the ignored files is not noticed.
+- With messages set to carry no detail, the runner's own messages hold
+  the names of roles, counts and times. A launcher's name is text of the
+  project and is sent only with detail.
+- `run.py start` starts a role whether or not it is due, with two
+  exceptions: the lead is started only while a bet is open, and from a
+  checkout the install is compared with the checkout first, as before a
+  pass.
 - The lock is on two things: the lock file, and the board's directory.
   The file is not in git, so it can be removed under a runner that holds
   it; the directory stays. The one case left is a runner that died while
