@@ -28,7 +28,9 @@ Standard library only.
 """
 import argparse
 import calendar
+import contextlib
 import difflib
+import errno
 import hashlib
 import html
 import json
@@ -44,6 +46,7 @@ sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
 sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
+import backup  # noqa: E402
 import bets  # noqa: E402
 import check_writes  # noqa: E402
 import guard  # noqa: E402
@@ -52,6 +55,11 @@ import models  # noqa: E402
 import notify  # noqa: E402
 import runrecord  # noqa: E402
 from board import field, first_line, one_line, read, read_json, sections, stamp  # noqa: E402
+
+try:
+    import fcntl
+except ImportError:                 # no file locks here: two writers of the page are then not kept apart
+    fcntl = None
 
 DEFAULT_DAYS = 7
 GUARD_STALE_MINUTES = 30
@@ -259,6 +267,58 @@ class Repo:
         return found
 
 
+def write_page(harness, page):
+    """Put the status page in its place, whole or not at all. The text is
+    written beside the tools' records and moved into place, so a reader, or
+    a commit of the page, never meets half a page, and a write that fails
+    leaves the page that was there. The page keeps the permissions it had.
+    If a link stands where the page belongs, the link is replaced and what
+    it points at is left alone. Raises OSError."""
+    target = Path(harness) / "board" / "STATUS.md"
+    beside = Path(harness) / "board" / "metrics" / f"status-page.{os.getpid()}.tmp"
+    beside.parent.mkdir(parents=True, exist_ok=True)
+    textio.write_whole(target, textio.encoded(page), beside)
+    return target
+
+
+@contextlib.contextmanager
+def page_lock(harness, wait=0):
+    """Hold the page for one writer. Gives True when this program may
+    write it, and False when another holds it and `wait` seconds were not
+    enough: a pass that commits the page for the remote holds it from
+    writing that page until the commit is made, so that the page it
+    commits is the one it wrote. Where there are no file locks, or the
+    lock file cannot be made, every writer is let through as before."""
+    handle = None
+    try:
+        path = runrecord.metrics(harness) / "page.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a") if fcntl is not None else None
+    except OSError:
+        handle = None
+    if handle is None:
+        yield True
+        return
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mine = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                    mine = True         # no locks are to be had here
+                    break
+                if time.monotonic() >= deadline:
+                    mine = False
+                    break
+                time.sleep(0.05)
+        yield mine
+    finally:
+        handle.close()
+
+
 def json_lines(path):
     """The last lines of a file of JSON lines, read from its end: the objects among them, oldest first."""
     try:
@@ -418,9 +478,13 @@ def gather(harness, now=None, days=None):
     data["last_ran"] = repo.role_commits() if repo.top else {}
     runs = runrecord.records(harness, now)
     settings = read_json(board / "runner.json")
+    runner_state = runrecord.read_state(harness)
+    # None when the settings cannot be read: what is on record about the push is then shown as it stands
+    pushes = settings.get("push", {}) if isinstance(settings, dict) else None
     data["runner"] = {"settings": settings if isinstance(settings, dict) else None,
                       "present": (board / "runner.json").exists(),
-                      "state": runrecord.read_state(harness), "runs": runs[-RUNS_SHOWN:],
+                      "state": runner_state, "runs": runs[-RUNS_SHOWN:],
+                      "backup": backup.standing(harness, pushes, runner_state),
                       "damaged": runrecord.damage(harness, now),
                       "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
@@ -659,6 +723,29 @@ def build(data):
     needs += [f"**A record of the runner cannot be read,** and it starts nothing until it can: {one_line(line)}. "
               f"Repair the file, or move it away to begin again with nothing held back and nothing counted"
               for line in runner["damaged"]]
+    saved = runner["backup"]
+    # not on the copy that is committed to be pushed: whoever reads that one on the remote reads it because
+    # the push that carried it went through
+    if saved["failed"] and not (data.get("page_for_remote") and saved["on"]):
+        # reasons that are about the setting or about where the working tree is, and not about one push
+        held = not saved["on"] or saved["why"] in (backup.SETTING, backup.OTHER_BRANCH, backup.NO_BRANCH,
+                                                   backup.CHANGED)
+        if saved["waiting"]:
+            waits = (f"{saved['waiting']} commit{'s' if saved['waiting'] != 1 else ''} made since the last push "
+                     f"that worked {'are' if saved['waiting'] != 1 else 'is'} not on the remote"
+                     + (", and nothing is pushed while that is so" if held else ""))
+        elif held:
+            waits = "Nothing is pushed while that is so"
+        elif saved["pushed"] is None:
+            waits = "This branch has not been pushed from here yet"
+        elif saved["waiting"] == 0:
+            waits = "No commit has been made since the last push that worked"
+        else:
+            waits = "It is not known how many commits wait"
+        where = f" to {one_line(saved['remote'])}" if saved["on"] else ""
+        needs.append(f"**The work is not being backed up.** Pushes{where} have failed since "
+                     f"{stamp(saved['failed'])}: {one_line(saved['why'])}. {waits}. To try now and to ask the "
+                     f"remote where it stands: `python3 ./tools/backup.py now`")
     for role, (why, until) in runrecord.held(runner["state"], now).items():
         needs.append(f"**{role} is held back**" + (f" until {stamp(until)}" if until is not None else "")
                      + f": {why}. To let it run sooner: run.py resume {role}")
@@ -804,6 +891,18 @@ def runner_blocks(data):
     if spent["tokens"] or of("tokens"):
         line += f", {spent['tokens']:,}{of('tokens')} tokens as the tools reported them"
     blocks = [("p", line + ".")]
+    saved = runner["backup"]
+    if data.get("page_for_remote") and saved["on"]:
+        # this copy is committed to be pushed: what a reader of the remote can rely on, and no count that the
+        # push carrying the page would at once make untrue
+        before = (f" Before that push, pushes had failed since {stamp(saved['failed'])}: "
+                  f"{one_line(saved['why'])}." if saved["failed"] else "")
+        blocks.append(("p", f"**Backup:** the runner committed this page to be pushed to "
+                            f"{one_line(saved['remote'])} with the work it describes. Read on the remote, it "
+                            f"arrived with that work.{before}"))
+    else:
+        text = backup.describe(saved, now)
+        blocks.append(("p", "**Backup:** " + text[0].upper() + text[1:] + "."))
     waits = []
     for role, entry in sorted(state["roles"].items()):
         until = entry.get("hold_until")
@@ -938,8 +1037,16 @@ def main(argv=None):
     if args.out == "-":
         sys.stdout.write(page)
     else:
-        target = Path(args.out) if args.out else harness / "board" / "STATUS.md"
-        target.write_bytes(textio.encoded(page))
+        if args.out:
+            target = Path(args.out)
+            target.write_bytes(textio.encoded(page))
+        else:
+            with page_lock(harness, wait=10) as mine:
+                if not mine:
+                    print("the status page is being committed by a pass of the runner at this moment, which "
+                          "writes it again when that is done; nothing was written")
+                    return 1
+                target = write_page(harness, page)
         print(f"wrote {target}")
     if args.html:
         Path(args.html).write_bytes(textio.encoded(to_html(blocks)))

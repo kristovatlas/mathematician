@@ -84,7 +84,7 @@ CLEARED_SECONDS = 3600      # a machine trouble gone this long is forgotten, so 
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 PLURAL = {"request": "requests", "bet to sign off": "bets to sign off", "setting to repair": "settings to repair",
           "stopped runner": "stopped runners", "role held back": "roles held back",
-          "record to repair": "records to repair"}
+          "backup that fails": "backups that fail", "record to repair": "records to repair"}
 
 
 class NotifyError(Exception):
@@ -409,6 +409,11 @@ def waiting(harness, now=None):
         found.append(("runner:not-ready", "setting to repair", f"the runner cannot start: {runner['not_ready'][0]}"))
     for line in runrecord.damage(harness, now)[:1]:
         found.append(("runner:damaged", "record to repair", f"the runner starts nothing: {line}"))
+    pushes = runner.get("push") or {}
+    if runrecord.number(pushes.get("failed_ts")):
+        # the reason is one of the fixed sentences of backup.py: nothing that git or the remote said
+        found.append(("runner:push", "backup that fails",
+                      f"the work is not being pushed to the remote: {pushes.get('why') or 'no reason was kept'}"))
     for role, (why, _) in runrecord.held(runner, time.time() if now is None else now).items():
         found.append((f"runner:held:{role}", "role held back", f"{role} is held back: {why}"))
     return found
@@ -425,7 +430,8 @@ def sweep(harness, now=None):
 
     def forget(state):
         for key in [k for k in state if k.startswith(("inbox:", "signoff:", "gates:", "runner:halted",
-                                                      "runner:not-ready", "runner:damaged", "runner:held:"))
+                                                      "runner:not-ready", "runner:damaged", "runner:held:",
+                                                      "runner:push"))
                     and k not in keys]:
             del state[key]
 

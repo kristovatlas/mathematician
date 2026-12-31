@@ -54,6 +54,7 @@ says so. More roles do not fix these. Three mechanisms do.
 | `tools/notify.py` | Reaches the human when a decision or an intervention is needed. |
 | `tools/status.py` | Writes the status page: what needs you, which roles are due, what has changed, where things stand. |
 | `tools/run.py` | The runner. One pass runs the guard and the sweep, rewrites the status page, and starts the first role that is due, one session at a time, within the limits you set. |
+| `tools/backup.py` | Pushes the branch to a remote you name, forward only, so that the work does not exist on one machine alone. The runner calls it in every pass. |
 | `tools/install.py` | Copies the harness into a project, records which model holds each role and how the human is reached, and can compare an install with this checkout. |
 | `tools/models.py` | Shows, checks and changes that election of models. |
 | `tests/` | Tests for the tools. Most include a case that must fail. |
@@ -369,7 +370,8 @@ What the runner holds to, from outside any model:
 - **The branch.** A session that leaves the working tree on another
   branch, or removes or rewrites the commits it started from, is
   reported.
-- **Never** signing a bet, closing a request, pushing or pulling.
+- **Never** signing a bet, closing a request, fetching, pulling or
+  merging. It pushes only if you name a remote, as described next.
 
 Run the runner from a checkout of this repository, with `--harness
 /path/to/project/harness`, and it also compares the installed prompts and
@@ -384,6 +386,106 @@ counted inside that figure; the other reported 12 input tokens and,
 apart from them, 188,000 read from cache. `"count"` says which fields the
 runner adds up for a launcher. Treat a cap on tokens as rough, and rely on
 the caps on sessions and minutes.
+
+### Keeping a copy of the work on a remote
+
+Everything a project has done sits in one working tree, on a machine
+where many sessions work and any of them can remove files by mistake.
+Name a remote of the repository in `board/runner.json`, and every pass
+pushes the branch the working tree is on:
+
+    "push": {"remote": "origin", "branch": "dev"}
+
+`remote` is the name of a remote, as `git remote` lists them, and never
+an address: what you type there is repeated in no message and no record,
+in case it was an address with a password in it. With `remote` left
+empty nothing is pushed, and `run.py check` says so. `branch` is
+optional. With it, only that branch is ever pushed, and a working tree
+found on another branch is reported instead; without it, the branch the
+working tree is on is pushed. A setting that cannot be used, such as a
+name that is no remote of the repository, is not read as "off": it is
+reported as a backup that fails, on every pass and also while the runner
+is switched off.
+
+- **When.** Every pass pushes if there is a commit the remote does not
+  have, whether the runner is on, off or stopped, and also while a
+  session is running. So work that a role commits as it goes is on the
+  remote a few minutes later.
+- **One place that is the latest.** After a session that made commits,
+  the runner commits `board/STATUS.md`, and nothing else, before it
+  pushes. The page on that branch of the remote is then the page as of
+  that session, and it says at its top when it was written. Between
+  sessions of the runner the page on the remote does not move; the one
+  in the working tree does. The page is committed only if your
+  repository already keeps it (commit it once yourself; a project that
+  keeps the page out of git is left alone), only on the branch that is
+  pushed, and never while a rebase, a merge or the like is under way.
+  Your hooks for a commit run for this one as well. If one refuses it,
+  the push goes without the page, and `run.py check` and the status page
+  say so.
+- **Forward only, one branch, no tags.** It never forces, and it never
+  fetches, pulls or merges. If the branch on the remote has commits this
+  one does not have, git refuses the push, you are told, and you bring
+  the two together. Tags are not pushed, and neither is a repository
+  that this one holds inside it, whatever git is set to do with them. If
+  the remote has more than one address to push to, the push counts only
+  when every one of them took the branch.
+- **Where pushes go is yours to say.** A session can write to
+  `board/runner.json` and to git's own settings. When a session begins,
+  the runner keeps a fingerprint of the `push` setting and of the
+  addresses git has for that remote. Until that run is on record, a push
+  is made only if both are still what they were, and a change to either
+  while the session ran stops the runner, whoever made it. From then on
+  nothing is pushed, and you are told that the backup fails, until you
+  have looked and run `run.py resume`. A push to the place you set goes
+  on as before, during a session and while the runner is stopped. The
+  push goes to the addresses that were compared: git is handed those,
+  and is not asked for them a second time. If the runner's state cannot
+  be read, nothing is pushed and no remote is asked anything, by a pass
+  or by `backup.py now`, until you have put that right, because the
+  state is where the fingerprint is kept. While a runner is at work,
+  nobody else pushes unless its state names what pushes are held to.
+- **Two minutes a push.** A push made by a pass is ended after two minutes and
+  reported. The first push of a large repository is better made by hand:
+  `python3 ./tools/backup.py now` gives it half an hour.
+- **Once a day whatever happens.** A pass with nothing new does not ask
+  the remote. Once a day the push is made all the same, so that a branch
+  that was removed or set back on the remote is put right, and one that
+  was moved elsewhere is reported.
+- **Your hooks run.** A check your repository makes before every push is
+  made before this one. It is handed the address as always, and a name
+  the runner made up for that push where it would be handed the
+  remote's name.
+- **A push that fails** is tried again on the next pass, is reported to
+  you once and then with the reminders, stands under Needs you on the
+  status page, with the number of commits that wait when that is known,
+  and counts against no role. What git printed is kept nowhere and sent
+  nowhere, because it can hold the address of the remote and an address
+  can hold a password. You see one of a few fixed sentences.
+  `python3 ./tools/backup.py now` tries at once and asks the remote
+  where its branch is, also when the push fails. It asks at every
+  address that a push goes to, and names none of them; an address that
+  is not the one pushes are held to is not asked. No address is put
+  among the arguments of a command the tool starts, where every user of
+  the machine could read it. That takes git 2.31 or later; with an older
+  git the push fails and says so. Git itself still hands the address to
+  the programs it starts, so keep a password in a credential helper and
+  not in an address. Run it once the way
+  the timer will run the runner, as that user and with that `PATH`: a
+  push that works in your terminal can fail there for want of the
+  program that holds your login.
+
+Three things this does not do. It does not cover work that is not
+committed yet, so the roles are told to commit as they go; nor commits
+on other branches, tags, stashes or the commits of a repository inside
+this one. It does not cover the tools' own
+records under `board/metrics/`, which are kept out of git. And it does not protect the copy on the remote from this machine,
+which holds a credential that can push: on the code host, set the branch
+to allow neither deletion nor a forced push. A branch other than your
+main one is a good choice, with a pull request from it to the main branch
+whenever you want the main branch brought up to date. Merge that pull
+request with a merge commit, so that the main branch holds the working
+branch's own commits and the next pull request shows only what is new.
 
 ### Updating, and checking an install
 
@@ -514,6 +616,11 @@ of this. The main ones:
 - **Sessions are counted from the log.** A session that writes no log
   entry is not counted against the budget. The drift check is asked to
   notice; no script does.
+- **The backup is as safe as the remote, and is untried against a real
+  code host.** The runner pushes forward only, but the machine holds a
+  credential that can do more: set the branch on the code host to refuse
+  deletion and forced pushes. Work that is not committed is not pushed.
+  Every test of the push used a repository on the same disk.
 - **Token spend is only what each tool reports.** The runner records it
   and the tools do not count alike. Budgets are in sessions and minutes.
 - **No harness makes a hard problem easy.** This one aims to put effort

@@ -7,5 +7,6 @@
   "roles": {},
   "retry_minutes": 15,
   "strikes": 3,
-  "limit_wait_minutes": 60
+  "limit_wait_minutes": 60,
+  "push": {"remote": "", "branch": ""}
 }

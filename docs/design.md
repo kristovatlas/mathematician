@@ -15,6 +15,8 @@ one mechanism here that answers it.
 | A bet runs on with no end. | The budget is a number of sessions on the card. When the log holds that many, the bet closes until the direction review decides. |
 | Work piles up unreviewed in scratch directories. | Nothing counts until the verifier enters it in the ledger. The guard counts uncommitted files, stashes, and commits that are on no remote. |
 | A long computation finishes and its output is gone. | `job.py` sends output to a file and records the job. The guard reports jobs that failed, were lost or went quiet, and processes whose output nobody can read. |
+| The work exists on one machine, where any session can remove it by mistake. | Every pass of the runner pushes the branch to a remote the human names, forward only. A push that fails is reported, and the status page gives the number of commits that wait when that is known. |
+| The latest state is spread over branches and reviews that stay open, and no one file says where things stand. | One working branch. After every session of the runner that commits, the runner commits the status page to it and pushes, so the page on that branch is the latest. Whether a result counts is its status in the ledger, not whether a branch was merged. |
 | The disk fills, or memory runs out, and nobody tells the human. | The guard is a script on a timer that messages the human, with a louder message when a disk is nearly full. Every role is told to raise trouble in the first line. |
 | A decision waits for the human, who does not know it. | Every request to the human is a file in the inbox, and a bet that needs signing counts too. A script sends a message when something new is waiting and one reminder a day while anything is. |
 | A request to the human is quietly closed by the role that raised it. | No role may change or remove an open request. Only the human closes one, and the status page lists any that disappeared without a record. |
@@ -264,6 +266,30 @@ not, the run got nowhere; the role waits longer each time and is then
 held back for a day while the human is told. A daily allowance bounds
 whatever that rule misses.
 
+**It keeps a copy elsewhere, and only forward.** If the human names a
+remote, every pass pushes the branch. A push reads the repository and
+writes nothing in it that a session works with, so it is made in every
+pass, also while a session runs and while the runner is stopped: the
+backup should not depend on anything else going well. For the same
+reason a setting that cannot be used is a backup that fails, and is
+reported as one: read as "off", a slip in the name of the remote would
+leave the work on one machine with nothing said. The one thing the
+runner commits is the status page, alone, and only while it holds the
+project's lock after a session that made commits, when no session of its
+own is at work; the index is left as it was for every other path. It
+commits the page only where a person would expect a commit: the page is
+in git already, the working tree is on the branch that is pushed, and no
+rebase or merge is under way. It never forces, fetches, pulls or merges.
+Bringing two histories together is a decision, and a script that made it
+could lose the very work the push is there to keep. What git prints when
+a push fails can hold the address of the remote, and an address can hold
+a password, so none of it is read past the lines about the branch, and
+none is kept: the runner records one of a few fixed sentences. Git is
+given a time limit and is waited for alone; what a hook leaves running
+is not. The copy on the remote is safe from this machine only if the
+code host refuses a deletion and a forced push of that branch; the
+harness cannot set that, and says so.
+
 **It does not judge.** Whether a session's work was any good is still the
 drift check's question and the verifier's.
 
@@ -477,6 +503,94 @@ What is checked, and how far to trust it.
 - Every session is fresh. A role elected as one persistent session is
   started fresh all the same, with a warning from `run.py check`.
 - Only Linux was tried.
+
+**The backup**
+
+- It is as safe as the remote. The runner pushes forward only, but the
+  machine holds a credential that can do more. Unless the code host
+  refuses a deletion and a forced push of that branch, a session on this
+  machine can still remove the copy.
+- Work that is not committed is not pushed, and neither are the tools'
+  own records under `board/metrics/`.
+- Between two daily pushes the runner goes by its own record of what it
+  pushed. A branch removed or set back on the remote in that time is
+  found by the next daily push, or by `backup.py show`.
+- Where pushes go is compared with a fingerprint taken when a session
+  begins: of the setting, and of the addresses git gives for the remote.
+  That holds the runner's own pushes, and `backup.py now`, from the start
+  of a session until its run is on record, and after a run that stopped
+  the runner until `resume`. It does not hold a session that runs git
+  itself, and it does not notice an address that is changed between
+  sessions, by hand or by a program that a session left running: the
+  next push then goes to the new address. A session that changes only
+  how git reaches the same address, such as a proxy, a login or a hook
+  of the repository, is not noticed either. A change that a person makes
+  while a session runs is taken for the session's, and if git cannot say
+  what the addresses are at the moment a session ends, that reads as a
+  change too: either way the runner stops until `resume`.
+- A push goes to the addresses that were compared with the fingerprint,
+  under a remote whose name is made up for that one command. Rules in
+  git's settings that rewrite a part of an address do not apply to it. A
+  rule that rewrites exactly that address, word for word, does, and one
+  written in the moment between the look and the push sends the push
+  where the rule says: git has no switch for its rewriting, and this was
+  tried with git 2.53. Settings that git keeps under the remote's own
+  name, other than its addresses and what it fetches to where, such as a
+  proxy or the program to run on the other side, do not apply to the
+  runner's push or to its question. A hook that runs before a push is
+  given the made-up name where it would be given the remote's. This was
+  tried with plain repositories on the same disk, and not with a tool
+  that stores large files elsewhere.
+- The fingerprint is kept in the runner's state file. A file that cannot
+  be read holds every push back. A file that is taken away, or written
+  anew without the fingerprint, holds a push back only while a runner is
+  at work, which is known by the lock it holds: a pass that meets the
+  runner in the moment before or after its session then prints that it
+  made no push, and the next pass pushes. With the file gone and no
+  runner at work nothing is held, as after a session that stopped the
+  runner, or when the runner has gone and its session has not. The
+  runner that started a session still compares with what it kept in
+  memory when the session ends.
+- No address is among the arguments of a command the push tool starts.
+  Git hands it on all the same: to its own helper for an address that
+  begins with https, and to a hook that runs before a push. An address
+  with a password in it can be read by other users of the machine while
+  those run. The settings are handed over in a way that git's notes for
+  version 2.31 name as new there; with an older git the push fails and
+  says so. Only 2.53 was tried.
+- Git is told to push no repository that this one holds inside it. A
+  project that keeps work in such a repository backs it up itself.
+- Where the locale cannot encode the name of a branch, git cannot be
+  started with that name, and a working tree on such a branch is not
+  pushed. What is said about it is poor: with no branch in the setting
+  a pass prints that the push could not be tried and puts no failure
+  on record; with the branch in the setting, the failure on record
+  says that the working tree is on another branch; and `run.py check`
+  ends in a traceback. This was tried with a name that is not ASCII
+  under an ASCII-only locale with Python's UTF-8 mode switched off by
+  hand. Python switches that mode on by itself in the C and POSIX
+  locales, so it takes that, or another locale that is not UTF-8,
+  which was not tried. It was so before the setting was checked
+  against git's own rule for names; that check does not depend on the
+  locale.
+- The remote is asked where its branch is at each address a push goes
+  to, one address at a time, and not at all when a push there would be
+  refused for where it goes.
+- Writers of the status page are kept apart by a file lock where the
+  system has one: a pass does not write the page while another commits
+  it for the remote. Elsewhere the page that is committed can be the one
+  another pass wrote in that moment.
+- A push that needs more than two minutes never completes from a pass,
+  and is reported each time. `backup.py now` gives it half an hour.
+- A commit of the status page that a hook holds up for five minutes is
+  ended, and the push goes without the page. A pass with a session
+  pushes twice, before and after, so it can wait for a remote twice.
+- A push lock that is held for longer than any push may take is reported
+  as a backup that fails; the runner does not end the process that holds
+  it.
+- It was tested against a repository on the same disk only. A login under
+  a timer, a slow network, signed pushes, a program that signs commits
+  and waits for a person, and a code host's own refusals are untried.
 
 **The guard and jobs**
 

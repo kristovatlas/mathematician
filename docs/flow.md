@@ -37,6 +37,7 @@ stateDiagram-v2
     note right of Watching
         This is how an install begins.
         Every few minutes a pass runs the guard,
+        pushes the work if you named a remote,
         tells you what waits for you and rewrites
         the status page. It starts no role.
         A role runs only when you start it.
@@ -62,7 +63,8 @@ stateDiagram-v2
 **Your part while it runs.** A message reaches you when something new
 waits for you, and one reminder a day while anything still does. What can
 wait: a request a role wrote, a main bet to sign, a machine alert, a
-stopped runner, a setting the runner cannot use, a role held back.
+stopped runner, a setting the runner cannot use, a role held back, a
+backup that fails.
 
 1. Read `board/STATUS.md`. It starts with what needs you.
 2. Act: `bets.py sign`, `notify.py close`, `run.py resume`.
@@ -83,7 +85,7 @@ script; the one session in the middle is a role.
 flowchart TD
     T(["Timer calls run.py once"]) --> I{"Is this an<br/>installed harness?"}
     I -->|"no"| X1(["Refuse. Nothing is written."])
-    I -->|"yes"| H["Run the guard, tell you what waits,<br/>rewrite the status page"]
+    I -->|"yes"| H["Run the guard, push the work if a remote is named,<br/>tell you what waits, rewrite the status page"]
     H --> E{"Runner<br/>switched on?"}
     E -->|"no"| X2(["End. No role is started."])
     E -->|"yes"| S{"Settings and<br/>election usable?"}
@@ -105,7 +107,8 @@ flowchart TD
     B --> R[["Session: the role's model works<br/>until it ends or its time is up"]]
     R --> C["Check from outside: the lane, the new commits,<br/>the branch, the harness's own files"]
     C --> W["Write the run record. Work out waits and holds.<br/>Take the mark away."]
-    W --> H2["Run the guard, tell you what waits,<br/>rewrite the status page"]
+    W --> P["If a remote is named and the session made commits:<br/>commit the status page, and only it"]
+    P --> H2["Run the guard, push the work if a remote is named,<br/>tell you what waits, rewrite the status page"]
     H2 --> X7(["End"])
 ```
 

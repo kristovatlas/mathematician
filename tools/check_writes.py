@@ -100,6 +100,8 @@ REQUEST = re.compile(r"board/inbox/alert[^/]*\Z", re.I)
 # how the files stood when a session began
 LOCKS = (
     r"notify-state\.json\.lock",
+    r"page\.lock",
+    r"push\.lock",
     r"runner\.lock",
     r"runner-state\.json\.lock",
 )
@@ -109,6 +111,7 @@ WRITTEN_WHOLE = (       # each is written beside itself first, as NAME.<process 
     r"notify-state\.json",
     r"runner-state\.json",
     r"session-[A-Za-z0-9_-]+\.json",
+    r"status-page",
 )
 LOCAL = re.compile(r"board/metrics/(session-[A-Za-z0-9_-]+\.json|" + "|".join(LOCKS)
                    + r"|(" + "|".join(WRITTEN_WHOLE) + r")\.\d+\.tmp)\Z")
