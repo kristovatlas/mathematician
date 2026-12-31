@@ -87,6 +87,8 @@ import subprocess  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
+
 PROTECTED = ("roles/", "tools/", "SOURCE.json")
 PARTS = ("board", "roles", "tools", "SOURCE.json")
 NOT_CHECKED = ("board/STATUS.md", "board/metrics/guard.jsonl", "board/metrics/notify-state.json",
