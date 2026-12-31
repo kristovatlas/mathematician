@@ -462,7 +462,7 @@ def tell_human(harness, findings):
                     priority=5 if any(f.get("critical") for f in alerts) else 4,
                     kind="alert", keys=keys, prefix="guard:")
     except (notify.NotifyError, SystemExit, OSError) as exc:
-        print(f"guard: could not tell the human: {exc}", file=sys.stderr)
+        textio.complain(f"guard: could not tell the human: {exc}")
 
 
 def report(findings):

@@ -1,0 +1,17 @@
+# The harness's own file: install.py writes it again at every install and
+# every update. Rules of your own go in board/.gitignore, which is yours
+# and is left as it is.
+#
+# What the tools keep on this machine. None of it is part of the record,
+# and none of it belongs in a commit: sessions/ holds what each session was
+# told and what it printed.
+guard.jsonl
+notify-state.json
+notifications.jsonl
+checkin.json
+session-*.json
+runs.jsonl
+runner-state.json
+sessions/
+*.lock
+*.tmp

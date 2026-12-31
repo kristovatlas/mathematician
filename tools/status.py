@@ -416,12 +416,12 @@ def gather(harness, now=None, days=None):
     table = read_json(harness / "roles" / "permissions.json")
     data["roles"] = table if isinstance(table, dict) else {}
     data["last_ran"] = repo.role_commits() if repo.top else {}
-    runs = runrecord.records(harness)
+    runs = runrecord.records(harness, now)
     settings = read_json(board / "runner.json")
     data["runner"] = {"settings": settings if isinstance(settings, dict) else None,
                       "present": (board / "runner.json").exists(),
                       "state": runrecord.read_state(harness), "runs": runs[-RUNS_SHOWN:],
-                      "damaged": runrecord.damage(harness),
+                      "damaged": runrecord.damage(harness, now),
                       "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
     inbox = board / "inbox"
@@ -939,10 +939,10 @@ def main(argv=None):
         sys.stdout.write(page)
     else:
         target = Path(args.out) if args.out else harness / "board" / "STATUS.md"
-        target.write_text(page, encoding="utf-8")
+        target.write_bytes(textio.encoded(page))
         print(f"wrote {target}")
     if args.html:
-        Path(args.html).write_text(to_html(blocks), encoding="utf-8")
+        Path(args.html).write_bytes(textio.encoded(to_html(blocks)))
         print(f"wrote {args.html}")
     return 0
 
