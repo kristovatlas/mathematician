@@ -2163,9 +2163,11 @@ class FourthReviewTest(PushBase):
         page.chmod(0o600)
         self.addCleanup(os.umask, os.umask(0o022))
         real = os.lstat
+        # by either name: a pass resolves the path of the harness, and the temporary directory may be behind a link
+        names = {os.fspath(page), os.fspath(page.resolve())}
 
         def fails(target, *args, **kwargs):
-            if os.fspath(target) == os.fspath(page):
+            if os.fspath(target) in names:
                 raise OSError(errno.EIO, "Input/output error", os.fspath(target))
             return real(target, *args, **kwargs)
 
