@@ -774,20 +774,29 @@ def changed(before, after):
     return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
 
 
+# The four below ask git, and a git that fails has not answered. Each raises CannotCheck then: read as "no
+# commit", "no branch", "rewritten" or "no commits", a failure would pass for a finding or for none.
+
 def head(git):
-    done = git.raw("rev-parse", "-q", "--verify", "HEAD")
-    return done.stdout.decode("ascii", "replace").strip() if done.returncode == 0 else None
+    """The commit the working tree is at, or None on a branch without a commit."""
+    return check_writes.commit_at(git)
 
 
 def branch(git):
     """The branch the working tree is on, or None when it is on no branch."""
     done = git.raw("symbolic-ref", "-q", "HEAD")
+    if done.returncode not in (0, 1):   # 1: on no branch
+        raise check_writes.CannotCheck("git could not say which branch the working tree is on")
     return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
 
 
 def still_holds(git, before):
     """Is the commit the session began at still part of what HEAD holds?"""
-    return git.raw("merge-base", "--is-ancestor", before, "HEAD").returncode == 0
+    done = git.raw("merge-base", "--is-ancestor", before, "HEAD")
+    if done.returncode not in (0, 1):   # 1: it is not
+        raise check_writes.CannotCheck("git could not say whether the commit the session began at is still "
+                                       "part of the history")
+    return done.returncode == 0
 
 
 def commits_since(git, before):
@@ -796,7 +805,7 @@ def commits_since(git, before):
     done = git.raw("log", "--format=%B%x1e", *span)
     names = {}
     if done.returncode != 0:
-        return names
+        raise check_writes.CannotCheck("git could not list the commits made since the session began")
     for message in done.stdout.decode("utf-8", "replace").split("\x1e"):
         if message.strip():
             name = check_writes.role_named(message) or "(none)"
@@ -1046,6 +1055,20 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
         count += 1                      # a second session of the role within the same second
         base = f"{first}-{count}"
     log_path, prompt_path = folder / f"{base}.log", folder / f"{base}.prompt.md"
+    # asked again of the two files themselves, with the lock held and before either exists: the rules may
+    # have changed since the pass looked, and a rule can tell these names from the ones it was asked about
+    exposed = open_to_git(top, [log_path, prompt_path])
+    if exposed:
+        raise check_writes.CannotCheck(
+            "git does not ignore " + ", ".join(os.path.relpath(path, top) for path in exposed) + ", which this "
+            "session would leave: a commit could take what it was told and what it printed into the history. "
+            + HOW_TO_IGNORE)
+    # the commit and the branch that everything the session does is held against. Not known means not held:
+    # a session whose start cannot be named is not started
+    head_before, branch_before = head(git), branch(git)
+    if head_before is None:
+        raise check_writes.CannotCheck("the project's repository has no commit, so there is nothing to hold "
+                                       "the session's commits against")
     prompt = prompt_for(harness, top, role, chosen["reasons"], entry, profile, minutes, by, chosen.get("bet"))
     prompt_path.write_text(prompt, encoding="utf-8")
     holding = {"pid": os.getpid(), "since": started, "role": role, "log": str(log_path), "boot": boot_id()}
@@ -1053,7 +1076,7 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
         note_lock(lock, holding)
 
     notes = []
-    head_before, own_before, branch_before = head(git), own_files(harness), branch(git)
+    own_before = own_files(harness)
     signed_before = digest(harness / SIGNOFFS)
     try:                                # the record of how the files stand, made by the runner and not by the role
         record_path = check_writes.session_record(harness, role)
@@ -1089,39 +1112,42 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
 
     def examine():
         outside, found_notes, unchecked = 0, [], []
+        lines = []
         try:
             if not record_path.exists() or record_path.read_bytes() != begun:
                 record_path.write_bytes(begun)          # the role made the record again; the runner's own counts
                 found_notes.append("the session made the record of the start again; the runner's own was used")
-            lines = []
             check_writes.check_tree(git, role, harness, prefix, lines.append)
-            found = [line for line in lines if line.startswith(("outside the lane", "gone since"))]
-            outside += len(found)
-            found_notes += found[:10]
         except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
             found_notes.append(f"the files could not be checked after the session: {exc}")
             outside += 1
             unchecked.append("its files")
-        head_after = head(git)
-        rewritten = bool(head_before) and head_after != head_before and not still_holds(git, head_before)
-        if branch(git) != branch_before:
-            outside += 1
-            found_notes.append(f"the working tree was on {branch_before or 'no branch'} when the session began and "
-                               f"is on {branch(git) or 'no branch'} now")
-        if rewritten:
-            outside += 1
-            found_notes.append(f"the commit the session began at ({head_before[:12]}) is no longer part of the "
-                               f"history: commits were removed or rewritten, or another branch was checked out")
-        named = commits_since(git, head_before) if head_after != head_before and not rewritten else {}
-        if head_after != head_before and head_before and not rewritten:
-            try:
+        # what the check did see counts as well, when it ended by saying that it could not see everything
+        found = [line for line in lines if line.startswith(("outside the lane", "gone since"))]
+        outside += len(found)
+        found_notes += found[:10]
+        head_after, named, rewritten = None, {}, False
+        try:
+            head_after, branch_after = head(git), branch(git)
+            if branch_after != branch_before:
+                outside += 1
+                found_notes.append(f"the working tree was on {branch_before or 'no branch'} when the session "
+                                   f"began and is on {branch_after or 'no branch'} now")
+            rewritten = head_after != head_before and not still_holds(git, head_before)
+            if rewritten:
+                outside += 1
+                found_notes.append(f"the commit the session began at ({head_before[:12]}) is no longer part of "
+                                   f"the history: commits were removed or rewritten, or another branch was "
+                                   f"checked out")
+            elif head_after != head_before:
+                named = commits_since(git, head_before)
                 lines = []
                 outside += check_writes.check_history(git, head_before, prefix, lines.append)
                 found_notes += [line for line in lines if not line.startswith(("history since", "note:"))][:10]
-            except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
-                found_notes.append(f"the commits could not be checked after the session: {exc}")
-                outside += 1
-                unchecked.append("its commits")
+        except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
+            found_notes.append(f"the commits could not be checked after the session: {exc}")
+            outside += 1
+            unchecked.append("its commits")
         others = sorted(name for name in named if name not in (role, "(none)"))
         if others:
             outside += 1
@@ -1497,6 +1523,33 @@ def unfinished(state):
             f"session did")
 
 
+STAND_INS = ("x.log", "x.prompt.md")    # for the two files that every session leaves in the folder of logs
+HOW_TO_IGNORE = ("Run install.py on this harness again: it puts back board/metrics/.gitignore. If \"logs\" in "
+                 "board/runner.json names a folder inside the project, the project's own rules must ignore "
+                 "what is in it. Records that a commit already holds are taken out with: git rm --cached")
+
+
+def open_to_git(top, paths):
+    """Those of the paths inside the repository at `top` that git does not
+    ignore, so that a commit of everything in sight would take them.
+    Raises CannotCheck when git does not say."""
+    git = check_writes.Git(top)
+    plain = {name: value for name, value in git.env.items() if name != "GIT_LITERAL_PATHSPECS"}    # not taken here
+    found = []
+    for path in paths:
+        if Path(top) not in Path(path).parents:
+            continue                    # outside the project: no commit of this repository can hold it
+        # 0: ignored. 1: not ignored, which is also the answer for a file that a commit holds
+        asked = subprocess.run(["git", "-C", str(top), "check-ignore", "-q", "--", str(path)],
+                               capture_output=True, env=plain, timeout=300)
+        if asked.returncode == 1:
+            found.append(path)
+        elif asked.returncode != 0:
+            raise check_writes.CannotCheck(f"git could not say whether it ignores {os.path.relpath(path, top)}: "
+                                           + board.one_line(asked.stderr.decode("utf-8", "replace"))[:200])
+    return found
+
+
 def project_problems(harness, top, settings):
     """What about the project's repository keeps the runner from starting a
     session, as lines."""
@@ -1507,24 +1560,16 @@ def project_problems(harness, top, settings):
                 "against. Make the first commit"]
     # What the runner keeps on this machine must not be taken for work: a role that commits everything in
     # sight would put prompts, output and the day's counts in the history, and a push would send them on.
-    kept = [runrecord.runs_path(harness), runrecord.state_path(harness), logs_dir(harness, settings) / "x.log"]
-    kept = [path for path in kept if Path(top) in path.parents]
-    open_to_git = []
-    plain = {name: value for name, value in git.env.items() if name != "GIT_LITERAL_PATHSPECS"}    # not taken here
-    for path in kept:
-        # 0: ignored. 1: not ignored, which is also the answer for a file that a commit holds
-        asked = subprocess.run(["git", "-C", str(top), "check-ignore", "-q", "--", str(path)],
-                               capture_output=True, env=plain, timeout=300)
-        if asked.returncode == 1:
-            open_to_git.append(os.path.relpath(path if path.name != "x.log" else path.parent, top))
-        elif asked.returncode != 0:
-            raise check_writes.CannotCheck(f"git could not say whether it ignores {os.path.relpath(path, top)}: "
-                                           + board.one_line(asked.stderr.decode("utf-8", "replace"))[:200])
-    if open_to_git:
-        return ["git does not ignore the runner's own records on this machine (" + ", ".join(open_to_git)
+    # Both files of a session are asked about: a rule for *.log says nothing of what the session was told.
+    folder = logs_dir(harness, settings)
+    kept = [runrecord.runs_path(harness), runrecord.state_path(harness)] + [folder / name for name in STAND_INS]
+    found = open_to_git(top, kept)
+    if found:
+        shown = [os.path.relpath(path, top) if path.name not in STAND_INS
+                 else os.path.join(os.path.relpath(folder, top), "*" + path.name[1:]) for path in found]
+        return ["git does not ignore the runner's own records on this machine (" + ", ".join(shown)
                 + "), so a commit could take what sessions were told and what they printed into the history. "
-                  "Run install.py on this harness again: it puts back board/metrics/.gitignore. Records that a "
-                  "commit already holds are taken out with: git rm --cached"]
+                + HOW_TO_IGNORE]
     return []
 
 

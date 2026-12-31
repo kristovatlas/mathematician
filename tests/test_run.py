@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -1109,10 +1110,6 @@ class PassWorkTest(Base):
         code, said = self.once()
         self.assertIn("run: the guard could not be run:", said)
         self.assertIn("run: starting verifier", said)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ReviewTest(Base):
@@ -2424,7 +2421,7 @@ class ThirdReviewTest(Base):
         self.assertEqual(code, 1)
         self.assertIn("NOT READY: git does not ignore the runner's own records on this machine "
                       "(harness/board/metrics/runs.jsonl, harness/board/metrics/runner-state.json, "
-                      "harness/board/metrics/sessions)", said)
+                      "harness/board/metrics/sessions/*.log, harness/board/metrics/sessions/*.prompt.md)", said)
         self.assertIn("Run install.py on this harness again", said)
         self.assertEqual(self.calls(), [])
         lines = []
@@ -2437,7 +2434,9 @@ class ThirdReviewTest(Base):
         self.assertEqual(ours.read_bytes(), (ROOT / "board" / "metrics" / ".gitignore").read_bytes())
         ours.write_text("# emptied\n")
         self.assertEqual(self.once()[0], 1)
-        created, kept, _, _ = install.install(self.harness)
+        with self.assertRaises(SystemExit):                 # it holds lines no install wrote: not without a word
+            install.install(self.harness)
+        created, kept, _, _ = install.install(self.harness, replace_changed=True)
         self.assertEqual(created, 0)
         self.assertEqual(ours.read_bytes(), (ROOT / "board" / "metrics" / ".gitignore").read_bytes())
         self.assertNotIn("runs.jsonl", (self.board / ".gitignore").read_text())    # the project's own: left as it was
@@ -2471,8 +2470,8 @@ class ThirdReviewTest(Base):
         self.commit("taken out again")
         self.settings(logs="../session output")             # outside the harness, inside the project
         code, said = self.once()
-        self.assertIn("NOT READY: git does not ignore the runner's own records on this machine (session output)",
-                      said)
+        self.assertIn("NOT READY: git does not ignore the runner's own records on this machine "
+                      "(session output/*.log, session output/*.prompt.md)", said)
         self.assertEqual(self.calls(), [])
         (self.repo / ".gitignore").write_text("/session output/\n")
         self.commit("ignored")
@@ -2816,7 +2815,8 @@ class ThirdReviewTest(Base):
             code, said = self.once()
         self.assertIn("run: verifier ended: ok", said)
         (call,) = self.calls()
-        self.assertEqual((call["role"], call["harness"]), ("verifier", str(self.harness)))
+        # the same place, however the temporary directory is reached: the runner names it by its real path
+        self.assertEqual((call["role"], Path(call["harness"]).resolve()), ("verifier", self.harness.resolve()))
         self.assertIsNone(self.state()["pending"])
 
     def test_positive_control_the_lead_is_not_started_by_hand_while_no_bet_is_open(self):
@@ -2855,3 +2855,210 @@ class ThirdReviewTest(Base):
         self.assertEqual(status.main(["--harness", str(self.harness), "--html", str(html)]), 0)
         self.assertIn("roles/odd\\udcfe.md", page.read_text(encoding="utf-8"))
         self.assertIn("roles/odd\\udcfe.md", html.read_text(encoding="utf-8"))
+
+
+class FourthReviewTest(Base):
+    """What a fourth review found: a check that was told nothing took that for good news."""
+
+    def ordinary_user(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read every file, so none can be closed to this test")
+
+    # ---- what a session was told, where a commit could take it
+
+    def test_positive_control_what_a_session_was_told_is_not_left_where_a_commit_takes_it(self):
+        self.note()
+        self.settings(logs="../session-output")             # outside the harness, inside the project
+        (self.repo / ".gitignore").write_text("*.log\n")    # rules for what a session prints, and for nothing else
+        self.commit("a note, and rules for the output only")
+        self.plan({"verifier": self.handles_note()})
+        code, said = self.once()
+        self.assertEqual(code, 1, said)
+        self.assertIn("NOT READY: git does not ignore the runner's own records on this machine "
+                      "(session-output/*.prompt.md)", said)
+        lines = []
+        self.assertEqual(run.check(self.harness, out=lines.append), 1)
+        self.assertEqual(run.start(self.harness, "verifier", out=lines.append), 1)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(list(self.repo.glob("session-output/*")), [])
+        (self.repo / ".gitignore").write_text("*.log\n*.prompt.md\n")
+        self.commit("and for what it was told")
+        self.assertIn("run: verifier ended: ok", self.once()[1])
+        self.assertEqual(len(list(self.repo.glob("session-output/*.prompt.md"))), 1)
+        self.assertNotIn("session-output", self.git("add", "--dry-run", "-A"))      # a commit of everything in
+        with open(self.repo / ".gitignore", "w") as rules:                           # sight takes neither file.
+            rules.write("*.log\n")                          # The control: with the first rules it would take one
+        self.assertIn(".prompt.md", self.git("add", "--dry-run", "-A"))
+
+    def test_positive_control_the_two_files_of_a_session_are_asked_about_by_name_before_either_is_written(self):
+        self.note()
+        self.settings(logs="../session-output")
+        # rules that ignore the names a pass asks about, and not what a session of the verifier leaves
+        (self.repo / ".gitignore").write_text("/session-output/*\n!/session-output/*-verifier.prompt.md\n")
+        self.commit("a note, and rules with a gap")
+        self.plan({"verifier": self.handles_note()})
+        code, said = self.once(now=self.now)
+        self.assertIn("run: the session of verifier could not be set up: git does not ignore session-output/", said)
+        self.assertIn("-verifier.prompt.md, which this session would leave", said)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(list(self.repo.glob("session-output/*")), [])       # neither file was written
+        self.assertIsNone(self.state()["pending"])
+        lines = []
+        self.assertEqual(run.start(self.harness, "verifier", out=lines.append), 1)      # nor when started by hand
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(list(self.repo.glob("session-output/*")), [])
+        (self.repo / ".gitignore").write_text("/session-output/*\n")
+        self.commit("the gap closed")
+        self.assertIn("run: verifier ended: ok", self.once(now=self.now + 3600)[1])
+
+    # ---- a file that cannot be read
+
+    def test_positive_control_a_file_that_cannot_be_read_starts_no_session(self):
+        self.ordinary_user()
+        self.note()
+        self.commit("a note")
+        closed = self.board / "checks" / "closed.md"
+        closed.write_text("what is in here?\n")
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o600)
+        self.plan({"verifier": self.handles_note()})
+        code, said = self.once(now=self.now)
+        self.assertIn("run: the session of verifier could not be set up: how the files stand could not be "
+                      "recorded", said)
+        self.assertIn("1 file cannot be read, so what is in it cannot be checked: harness/board/checks/closed.md",
+                      said)
+        self.assertEqual(self.calls(), [])
+        self.assertIsNone(self.state()["pending"])
+        closed.chmod(0o600)                                 # the control: it can be read, and the session runs
+        self.assertIn("run: verifier ended: ok", self.once(now=self.now + 3600)[1])
+
+    def test_positive_control_a_file_that_a_session_leaves_closed_stops_the_runner(self):
+        self.ordinary_user()
+        self.note()
+        self.commit("a note")
+        closed = "harness/board/checks/closed.md"
+        self.addCleanup(lambda: (self.repo / closed).exists() and (self.repo / closed).chmod(0o600))
+        self.plan({"verifier": self.handles_note() + [{"write": closed, "text": "what is in here?\n"},
+                                                      {"run": ["chmod", "000", closed]}]})
+        code, said = self.once()
+        record = self.runs()[-1]
+        self.assertTrue(any("could not be checked after the session: 1 file cannot be read" in note
+                            for note in record["notes"]), record["notes"])
+        # what the check did see is kept as well
+        self.assertTrue(any("closed.md: it cannot be read" in note for note in record["notes"]), record["notes"])
+        self.assertIn("could not be held against its lane: its files could not be checked",
+                      self.state()["halted"]["why"])
+        folder = self.add_bet("b1")                         # work for the lead, which the next pass would start
+        self.git("add", "--", str(folder))
+        self.git("commit", "-q", "-m", "work for the lead", "--", str(folder))
+        code, said = self.once()
+        self.assertIn("run: the runner has stopped: the session of verifier", said)
+        self.assertEqual([call["role"] for call in self.calls()], ["verifier"])
+
+    # ---- a git that fails
+
+    SWEPT = ("rev-parse", "symbolic-ref", "merge-base", "log", "ls-tree", "show", "cat-file", "diff-tree",
+             "config", "status", "diff-index", "ls-files", "rev-list")
+
+    def failing(self, command, nth, seen):
+        """Git.raw with exit status 128 for the nth call of one git command, and for no other call.
+        `seen` counts the calls of each command."""
+        real = run.check_writes.Git.raw
+
+        def raw(git, *args):
+            name = next((arg for arg in args if isinstance(arg, str) and arg in self.SWEPT), None)
+            seen[name] = seen.get(name, 0) + 1
+            if name == command and seen[name] == nth:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: unable to read the object store\n")
+            return real(git, *args)
+
+        return mock.patch.object(run.check_writes.Git, "raw", raw)
+
+    def rewind(self, base):
+        """The project as it was at `base`, with nothing on record about any run."""
+        metrics = self.board / "metrics"
+        for entry in metrics.iterdir():
+            if entry.name != ".gitignore":
+                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+        self.git("reset", "-q", "--hard", base)
+        self.git("clean", "-q", "-fd")
+        Path(str(self.plan_file) + ".calls").unlink(missing_ok=True)
+
+    def test_positive_control_a_git_that_fails_once_never_passes_what_a_session_did(self):
+        """A session discards work that was not committed and commits a file outside its lane. Whichever
+        single call of git fails, the pass ends in one of three ways: no session was started, both are
+        reported, or the runner has stopped for someone to look. Never: it ran, and nothing was said."""
+        self.note()
+        self.commit("a note")
+        base = self.git("rev-parse", "HEAD").strip()
+        goal = self.board / "GOAL.md"
+
+        def arrange():
+            self.rewind(base)
+            with open(goal, "a", encoding="utf-8") as handle:
+                handle.write("\nwork that nobody has committed yet\n")
+            self.plan({"verifier": [{"run": ["git", "checkout", "-q", "--", "harness/board/GOAL.md"]},
+                                    {"write": "outside.txt"},
+                                    {"commit": "not mine to change\n\nRole: verifier", "paths": ["outside.txt"]}]})
+
+        def reported():
+            notes = [note for record in self.runs() for note in record["notes"]]
+            return (any("outside.txt" in note for note in notes)
+                    and any(note.startswith("gone since this session began: harness/board/GOAL.md") for note in notes))
+
+        arrange()
+        counts = {}
+        with self.failing(None, 0, counts):
+            self.once(now=self.now)                         # the control: nothing fails, and both are reported
+        self.assertEqual(len(self.calls()), 1)
+        self.assertTrue(reported(), self.runs()[-1]["notes"])
+        self.assertEqual(self.runs()[-1]["outside"], 2, self.runs()[-1]["notes"])
+        self.assertIsNone(self.state()["halted"])
+        for command in ("rev-parse", "symbolic-ref", "merge-base", "log", "ls-tree", "show", "diff-tree", "status"):
+            self.assertGreater(counts.get(command, 0), 0, f"the pass never asked git for {command}")
+        tried = 0
+        for command in self.SWEPT:
+            for nth in range(1, counts.get(command, 0) + 1):
+                with self.subTest(command=command, nth=nth):
+                    arrange()
+                    with self.failing(command, nth, {}):
+                        code, said = self.once(now=self.now)
+                    tried += 1
+                    started, stopped = len(self.calls()), self.state()["halted"] is not None
+                    self.assertTrue(not started or stopped or reported(),
+                                    f"the session ran, the runner goes on, and nothing was said:\n{said}\n"
+                                    + "\n".join(note for record in self.runs() for note in record["notes"]))
+        self.assertEqual(tried, sum(counts.get(command, 0) for command in self.SWEPT))
+
+    def test_positive_control_a_commit_that_cannot_be_named_under_the_lock_starts_no_session(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": [{"write": "outside.txt"},
+                                {"commit": "not mine to change\n\nRole: verifier", "paths": ["outside.txt"]}]})
+        seen = {}
+        with self.failing("rev-parse", 2, seen):            # the first is asked before the lock, and answers
+            code, said = self.once(now=self.now)
+        self.assertGreaterEqual(seen["rev-parse"], 2)
+        self.assertIn("run: the session of verifier could not be set up: git could not say which commit the "
+                      "working tree is at", said)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.repo / "outside.txt").exists())
+        self.assertIsNone(self.state()["pending"])
+
+    def test_positive_control_history_that_git_cannot_vouch_for_is_not_called_rewritten(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+        with self.failing("merge-base", 1, {}):
+            code, said = self.once(now=self.now)
+        record = self.runs()[-1]
+        self.assertFalse(any("no longer part of the history" in note for note in record["notes"]), record["notes"])
+        self.assertTrue(any("the commits could not be checked after the session: git could not say whether the "
+                            "commit the session began at is still part of the history" in note
+                            for note in record["notes"]), record["notes"])
+        self.assertIn("could not be held against its lane: its commits could not be checked",
+                      self.state()["halted"]["why"])
+
+
+if __name__ == "__main__":
+    unittest.main()
