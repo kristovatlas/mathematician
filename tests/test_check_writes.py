@@ -128,7 +128,7 @@ class LaneTest(Project):
 
     def test_status_page_and_machine_records_are_not_held_against_a_role(self):
         self.path("board/STATUS.md").write_text("rebuilt\n")
-        for name in ("guard.jsonl", "notify-state.json", "notifications.jsonl", "checkin.json",
+        for name in ("guard.jsonl", "models.json.4242.tmp", "notify-state.json", "notifications.jsonl", "checkin.json",
                      "notify-state.json.lock", "notify-state.json.4242.tmp", "guard.jsonl.4242.tmp"):
             self.path("board/metrics/" + name).write_text("{}\n")
         self.assertFalse(self.outside("literature-scout"))

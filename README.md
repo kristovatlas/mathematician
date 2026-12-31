@@ -311,8 +311,15 @@ first, say, while you still start the lead yourself.
     python3 harness/tools/run.py resume
 
 A hold you make with `stop` is yours: no session that ends meanwhile lifts
-it. `stop --now` ends the session that is running and nothing else, so a
-runner started with `loop` goes on with its passes.
+it. A hold on one role is lifted by `resume` with that role's name and by
+nothing else; plain `resume` starts the runner again and says which roles
+are still held. `stop --now` ends the session that is running and nothing
+else, so a runner started with `loop` goes on with its passes.
+
+A session that ends and leaves programs of its own running has them
+ended by the runner, after asking them to end, and the run's record says
+so: the next session must not start beside them. A computation that is to
+outlive its session goes through `job.py --detach`.
 
 What the runner holds to, from outside any model:
 

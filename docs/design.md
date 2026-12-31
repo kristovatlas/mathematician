@@ -367,14 +367,41 @@ What is checked, and how far to trust it.
   compares the install with the checkout before every pass.
 - Its own records under `board/metrics/` are ordinary files that a role
   with a shell could change, the record of a stop among them. A record
-  that is damaged stops the runner; one that is removed, or changed into
-  something that still reads well, does not.
+  that is damaged stops the runner. So does the removal of those records
+  during a session, which a command that clears untracked files brings
+  about: the runner finds its own mark gone when the session ends, stops,
+  and says that stops, holds and the day's counts may be gone with it.
+  Removed between sessions, or changed into something that still reads
+  well, they are not missed. A stop or a hold written into the state by
+  hand in a form the runner does not write is not read as one.
+- The lock is on two things: the lock file, and the board's directory.
+  The file is not in git, so it can be removed under a runner that holds
+  it; the directory stays. The one case left is a runner that died while
+  its session ran in a tree where the lock file was removed as well:
+  nothing then names that session, and after the unfinished mark is
+  cleared with `resume` a second one can start beside it.
+- Between starting a session and noting it in the lock file there are a
+  few milliseconds. A runner that dies in them leaves a session that
+  `stop --now` cannot find.
+- The process ids in the lock file are believed only for the start of the
+  machine they were written in. Within one, a number that was given to
+  another program in the meantime would be taken for the session.
+- Bytecode left beside the installed tools is not run: the tools read
+  their own source. The lane check still reports such a file.
+- A run's line in the record is bounded. Of a session that changed more
+  than fifty of the harness's files, or a tool that reports more than
+  fifty figures about its use, the first fifty are kept.
+- After the clock is set back, runs dated later than now are left out of
+  the day's count until the clock has caught up.
+- `run.py check` does not ask the guard, so it can name a role that a
+  pass would hold back for an alert about the machine.
 - One line of the record of runs that cannot be read is enough to stop
   everything until a person repairs it. That is on purpose, and it means
   a write cut off at the wrong moment needs a person.
 - A run started by hand is outside the day's allowance. Its minutes are
   counted afterwards.
-- A session that is ended at its time limit gets twenty seconds to finish
+- A session that is ended at its time limit gets twenty seconds to finish,
+  it and everything it started,
   before it is ended outright. They are counted, and they can take a day
   that far past its allowance of minutes. With fewer than `least_minutes`
   left in a day, those minutes go unused.

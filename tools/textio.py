@@ -6,6 +6,7 @@ never fails on a character the terminal cannot show.
 import sys
 
 sys.dont_write_bytecode = True
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
 
 UTF8 = "utf-8"
 

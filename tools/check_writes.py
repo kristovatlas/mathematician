@@ -87,6 +87,8 @@ import subprocess  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
+
 PROTECTED = ("roles/", "tools/", "SOURCE.json")
 PARTS = ("board", "roles", "tools", "SOURCE.json")
 NOT_CHECKED = ("board/STATUS.md", "board/metrics/guard.jsonl", "board/metrics/notify-state.json",
@@ -96,9 +98,20 @@ SESSION_OUTPUT = "board/metrics/sessions"   # what the runner's sessions printed
 REQUEST = re.compile(r"board/inbox/alert[^/]*\Z", re.I)
 # what the tools leave beside those records while they write them, and this check's own record of
 # how the files stood when a session began
-LOCAL = re.compile(r"board/metrics/(notify-state\.json\.lock|session-[A-Za-z0-9_-]+\.json"
-                   r"|runner\.lock|runner-state\.json\.lock"
-                   r"|(notify-state\.json|guard\.jsonl|session-[A-Za-z0-9_-]+\.json|runner-state\.json)\.\d+\.tmp)\Z")
+LOCKS = (
+    r"notify-state\.json\.lock",
+    r"runner\.lock",
+    r"runner-state\.json\.lock",
+)
+WRITTEN_WHOLE = (       # each is written beside itself first, as NAME.<process id>.tmp, and moved into place
+    r"guard\.jsonl",
+    r"models\.json",
+    r"notify-state\.json",
+    r"runner-state\.json",
+    r"session-[A-Za-z0-9_-]+\.json",
+)
+LOCAL = re.compile(r"board/metrics/(session-[A-Za-z0-9_-]+\.json|" + "|".join(LOCKS)
+                   + r"|(" + "|".join(WRITTEN_WHOLE) + r")\.\d+\.tmp)\Z")
 LINK = "a link, and a role writes ordinary files"
 
 
