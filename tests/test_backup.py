@@ -1555,6 +1555,50 @@ class ThirdReviewTest(PushBase):
         self.assertEqual(self.there(), self.here())
         self.assertIsNone(self.state()["push"]["failed_ts"])
 
+    def test_positive_control_a_session_that_leaves_the_settings_unreadable_has_changed_where_pushes_go(self):
+        self.pushing()
+        self.commit("the human's own settings")
+        self.once(self.now)
+        self.note()
+        self.commit("a note for the verifier")
+        self.plan({"verifier": [{"write": "harness/board/runner.json", "text": "{ not json"}] + self.handles_note()})
+        self.once(self.now + 60)
+        with self.assertRaises(run.RunnerError):
+            run.load(self.harness)
+        self.assertIn("where pushes go was changed while verifier was running", self.state()["halted"]["why"])
+        self.assertTrue(any("where pushes go is not what it was when the session began" in note
+                            for note in self.runs()[-1]["notes"]), self.runs()[-1]["notes"])
+        self.assertIsInstance(self.state()["halted"]["push_mark"], str)
+
+    def test_positive_control_a_run_started_by_hand_that_changed_where_pushes_go_stops_the_runner_too(self):
+        second = self.bare("second.git")
+        self.pushing()
+        self.commit("the human's own settings")
+        self.once(self.now)
+        self.note()
+        self.commit("a note for the verifier")
+        self.plan({"verifier": [{"run": ["git", "remote", "set-url", "backup", str(second)]}] + self.handles_note()})
+        lines = []
+        run.start(self.harness, "verifier", out=lines.append)
+        said = "\n".join(lines)
+        self.assertEqual(len(self.calls()), 1, said)
+        self.assertIn("where pushes go is not what it was when the session began", said)
+        self.assertIn("run: the runner has stopped because of this run and starts nothing until: run.py resume", said)
+        self.assertIn("where pushes go was changed while verifier was running", self.state()["halted"]["why"])
+        self.assertEqual(self.at(second), "")
+        self.once(self.now + 60)
+        self.assertEqual(self.at(second), "")
+        # the control: a run started by hand that changes nothing stops nothing
+        self.git("remote", "set-url", "backup", str(self.remote))
+        run.resume(self.harness, out=lambda line: None)
+        self.note("verify-2030-01-02-r2.md")
+        self.commit("another note")
+        self.plan({"verifier": self.handles_note("verify-2030-01-02-r2.md")})
+        lines = []
+        run.start(self.harness, "verifier", out=lines.append)
+        self.assertNotIn("the runner has stopped because of this run", "\n".join(lines))
+        self.assertIsNone(self.state()["halted"])
+
     def test_the_fingerprint_of_where_pushes_go(self):
         first = backup.mark(self.harness, {"remote": "backup"})
         self.assertEqual(first, backup.mark(self.harness, {"remote": " backup ", "branch": ""}))
@@ -1573,6 +1617,19 @@ class ThirdReviewTest(PushBase):
         self.assertFalse(backup.moved(self.harness, {"remote": "backup"}, held))
         for odd in (None, 5, {"x": 1}, ["a"]):              # a mark that is no mark holds nothing
             self.assertIsNone(backup.held_to(dict(runrecord.fresh(), halted={"ts": 1, "why": "x", "push_mark": odd})))
+        # the setting is in it as well as the address: another name for the same address is another setting
+        self.git("remote", "add", "twin", str(self.remote))
+        self.assertEqual(backup.push_urls(self.repo, "twin"), backup.push_urls(self.repo, "backup"))
+        self.assertNotEqual(backup.mark(self.harness, {"remote": "twin"}), backup.mark(self.harness, {"remote": "backup"}))
+        # what a git that failed printed is never taken for an address
+        self.assertEqual(backup.push_urls(self.repo, "backup"), [str(self.remote)])
+        self.assertIsNone(backup.push_urls(self.repo, "no-such-remote"))
+        failed = subprocess.CompletedProcess([], 1, "somewhere\n", "")
+        with mock.patch.object(backup, "git", return_value=failed):
+            self.assertIsNone(backup.push_urls(self.repo, "backup"))
+        nothing = subprocess.CompletedProcess([], 0, "\n", "")
+        with mock.patch.object(backup, "git", return_value=nothing):
+            self.assertIsNone(backup.push_urls(self.repo, "backup"))
 
     # ---- this repository and no other
 
