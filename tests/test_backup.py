@@ -2103,6 +2103,21 @@ class FourthReviewTest(PushBase):
         self.assertEqual(self.at(second), "")
 
     @unittest.skipIf(fcntl is None, "no file locks here")
+    def test_positive_control_with_the_lock_file_taken_away_as_well_no_push_gets_through(self):
+        """A command that removes untracked files takes the lock file from under the runner. The board's
+        own directory is locked as well, and it is asked about too."""
+        second = self.bare("second.git")
+        self.git("remote", "add", "second", str(second))
+        self.note()
+        self.commit("a note for the verifier")
+        gone = [str(runrecord.state_path(self.harness)), str(run.lock_path(self.harness))]
+        self.plan({"verifier": [{"run": ["rm", "-f", *gone]}, self.rewrite_settings(remote="second"),
+                                self.a_pass_meanwhile()] + self.handles_note()})
+        code, said = self.once(self.now)
+        self.assertEqual(len(self.calls()), 1)              # the pass made meanwhile started no session either
+        self.assertEqual(self.at(second), "")
+
+    @unittest.skipIf(fcntl is None, "no file locks here")
     def test_positive_control_while_a_runner_is_at_work_nobody_else_pushes_without_a_hold(self):
         push = {"remote": "backup"}
         self.pushing()
