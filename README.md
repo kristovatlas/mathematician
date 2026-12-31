@@ -426,7 +426,9 @@ is switched off.
   that was removed or set back on the remote is put right, and one that
   was moved elsewhere is reported.
 - **Your hooks run.** A check your repository makes before every push is
-  made before this one.
+  made before this one. It is handed the address as always, and a name
+  the runner made up for that push where it would be handed the
+  remote's name.
 - **A push that fails** is tried again on the next pass, is reported to
   you once and then with the reminders, stands under Needs you on the
   status page, with the number of commits that wait when that is known,

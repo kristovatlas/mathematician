@@ -1948,6 +1948,19 @@ class FourthReviewTest(PushBase):
         self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now + 60), ("pushed", None))
         self.assertEqual(self.git("log", "HEAD", "--branches", "--not", "--remotes", "--format=%H"), "")
 
+    def test_a_hook_before_the_push_is_handed_the_address_and_a_made_up_name(self):
+        self.pushing()
+        saw = Path(self.tmp.name) / "hook-saw.txt"
+        hook = self.repo / ".git" / "hooks" / "pre-push"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'#!/bin/sh\nprintf "%s\\n%s\\n" "$1" "$2" > "{saw}"\n'
+                        f'git config --get "remote.$1.url" >> "{saw}"\n')
+        hook.chmod(0o755)
+        self.assertEqual(backup.push_now(self.harness, {"remote": "backup"}, now=self.now), ("pushed", None))
+        name, address, looked_up = saw.read_text().splitlines()
+        self.assertRegex(name, r"\Aharness-[0-9a-f]{24}\Z")
+        self.assertEqual((address, looked_up), (str(self.remote), str(self.remote)))    # and it can look the name up
+
     def test_positive_control_a_remote_whose_addresses_git_does_not_give_is_not_pushed_to(self):
         self.pushing()
         asked = []
