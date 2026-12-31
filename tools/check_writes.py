@@ -105,6 +105,7 @@ LOCKS = (
 )
 WRITTEN_WHOLE = (       # each is written beside itself first, as NAME.<process id>.tmp, and moved into place
     r"guard\.jsonl",
+    r"models\.json",
     r"notify-state\.json",
     r"runner-state\.json",
     r"session-[A-Za-z0-9_-]+\.json",

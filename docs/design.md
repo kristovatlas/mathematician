@@ -23,7 +23,7 @@ one mechanism here that answers it.
 | A cheap model is asked whether new outside work matters, and says no. | Noticing and judging are separate roles. A cheap model lists what is new; the strongest mathematical model decides whether it bears on the problem. |
 | More agents are started than the machine can run. | The resource manager sets a limit from measured load. |
 | Status reports go stale and disagree. | One board. The briefer reports only what is on it. |
-| Errors survive because the author checked the work. | A separate verifier, on a different model where possible. |
+| Errors survive because the author checked the work. | A separate verifier, on a model of a different family where possible. |
 | The same failed idea is tried again. | The retired ideas, read before any new attempt, each with what would bring it back. |
 
 ## Principles
@@ -40,9 +40,16 @@ on. The verifier decides what is true. No role grades itself.
 
 **The human chooses who holds each role.** The election of models is made
 at install and kept in a file no role may write. The roles that check the
-lead should run on a different model from the lead, because two runs of
-one model tend to share their mistakes. When a better model appears, the
-human changes one line; nothing else in the harness refers to a model.
+lead should run on a model of a different family from the lead's, because
+two runs of one model, and two models of one family, tend to share their
+mistakes. That matters most for the verifier, which also has to be strong
+enough at the mathematics to find a real flaw. A script can warn about
+the family, which it guesses from the model's name unless the human has
+recorded it; it cannot judge the strength. The family is recorded for
+the model and not for the role, so that it cannot stay behind when a
+role is given another model, and one record beside one guess is not
+taken to show a difference. When a better model appears, the human
+changes one line; nothing else in the harness refers to a model.
 
 **A script where a script will do.** Whether a bet is open, which role is
 due, who wrote which file and whether the disk is full are all worked out
@@ -495,6 +502,21 @@ What is checked, and how far to trust it.
 - It is as fresh as its last run, and says when it was built.
 - Without a check-in it compares with the last commit before the period,
   so changes that were never committed before then are not told apart.
+
+**The election of models**
+
+- A family is guessed from how a name is spelt, against a short table
+  of product names. A product name with its number and more of the name
+  run on after it, such as `o3mini`, is recognised; one with other
+  letters run on after it, such as `geminipro`, is not, and neither is a
+  name the table does not have. Record the family where the guess is
+  wrong.
+- Text in `board/models.json` that cannot be written as UTF-8, which
+  JSON can hold as half of a character pair, is reported by `check` as a
+  mistake, and no command changes the file until it is taken out by hand.
+- `models.py set` writes the file again whole, with the permissions it
+  had and its entries in the order they were in. The spacing a person
+  gave the file is not kept.
 
 **Everything else**
 

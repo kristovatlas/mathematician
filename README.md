@@ -88,10 +88,34 @@ months; treat this as a starting point and update it.
 | Role | Recommended | Why |
 |---|---|---|
 | Lead mathematician | GPT 6.3 Astra, at effort xhigh or higher | Not Claude Opus 5.6 for this role: in our use its safeguards often stopped ordinary mathematical work. |
-| Roles that check the lead: drift check, direction review, verifier, obstruction finder | The latest Claude Fable | A different model family from the lead, so the two do not share their mistakes. |
+| Verifier | A strong mathematical model from a different family than the lead's. With GPT 6.3 Astra as lead: Claude Fable 5.2 | Only what the verifier marks verified counts as a result, so the ledger is as good as this role. It needs the mathematics to find a real flaw, and another family so that it does not share the lead's mistakes. |
+| The other roles that check the lead: drift check, direction review, obstruction finder | The latest Claude Fable | A different model family from the lead, for the same reason. |
 | Literature scout, adjacent-problems researcher | The strongest mathematical model you have | Judging whether someone else's work overlaps yours is as hard as the research itself. |
 | Literature watch | A small, cheap model | It lists what is new and judges nothing. |
 | Resource manager, briefer, harness evaluator | No recommendation yet | |
+
+None of this is applied for you: the install takes the models you name
+and reports `NOT READY` until every role has one. `models.py check` warns
+when a role that checks the lead runs on the lead's model, or on one that
+appears to be of the same family, and when the two can come to that on a
+profile, such as the fallback the runner turns to by itself.
+
+The family of a model is guessed from its name, and the table of roles
+shows a guess with a `?` after it. The guess knows a few well-known
+product names, a short list in `tools/models.py` that will age, also
+where more of the name follows the product's number, as in `o3mini`; for
+any other name it is the first run of letters in the name. Where a guess
+is wrong, record the family:
+
+    python3 harness/tools/models.py set --family MODEL=NAME
+
+A role's name in place of `MODEL` stands for the model that role runs on,
+and an empty `NAME` takes the record away. A family belongs to the model,
+whichever roles run on it, and is kept under `"families"` in
+`board/models.json`. Two models are taken to be of different families
+only when a family is recorded for both, or when the guesses from their
+names differ too: one record beside one guess does not show a difference,
+so record both.
 
 ## Requirements
 
@@ -111,7 +135,7 @@ project and settles two things: which model holds each role, and how the
 human is reached. From a checkout of this repository:
 
     python3 tools/install.py /path/to/project/harness \
-        --default-model model-b --model lead=model-a --effort lead=high \
+        --default-model checker-model --model lead=lead-model --effort lead=high \
         --notify ntfy --notify-to ~/.config/harness/ntfy-topic
 
 The install reports `NOT READY` until every role has a model and a way to
@@ -127,10 +151,13 @@ stops the install before it changes a thing.
 
 ### Models
 
-In the example `model-a` does the mathematics and `model-b` holds every
-other role, including the ones that check the lead. Any role can be given
-its own model, and the install warns when a role that checks the lead runs
-on the lead's own model.
+In the example `lead-model` does the mathematics and `checker-model` holds
+every other role, including the ones that check the lead. Any role can be
+given its own model. The install warns when a role that checks the lead
+runs on the lead's own model, or on one that appears to be of the same
+family; see [Recommended models](#recommended-models). The table it
+prints shows `lead?` and `checker?` as the families here: guesses, from
+the first letters of two names that are placeholders.
 
 The election is kept in `harness/board/models.json`, which only the human
 may change. A role can have named profiles there, for example a costly
