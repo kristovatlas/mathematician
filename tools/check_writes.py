@@ -98,9 +98,19 @@ SESSION_OUTPUT = "board/metrics/sessions"   # what the runner's sessions printed
 REQUEST = re.compile(r"board/inbox/alert[^/]*\Z", re.I)
 # what the tools leave beside those records while they write them, and this check's own record of
 # how the files stood when a session began
-LOCAL = re.compile(r"board/metrics/(notify-state\.json\.lock|session-[A-Za-z0-9_-]+\.json"
-                   r"|runner\.lock|runner-state\.json\.lock"
-                   r"|(notify-state\.json|guard\.jsonl|session-[A-Za-z0-9_-]+\.json|runner-state\.json)\.\d+\.tmp)\Z")
+LOCKS = (
+    r"notify-state\.json\.lock",
+    r"runner\.lock",
+    r"runner-state\.json\.lock",
+)
+WRITTEN_WHOLE = (       # each is written beside itself first, as NAME.<process id>.tmp, and moved into place
+    r"guard\.jsonl",
+    r"notify-state\.json",
+    r"runner-state\.json",
+    r"session-[A-Za-z0-9_-]+\.json",
+)
+LOCAL = re.compile(r"board/metrics/(session-[A-Za-z0-9_-]+\.json|" + "|".join(LOCKS)
+                   + r"|(" + "|".join(WRITTEN_WHOLE) + r")\.\d+\.tmp)\Z")
 LINK = "a link, and a role writes ordinary files"
 
 

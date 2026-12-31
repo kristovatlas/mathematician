@@ -2044,26 +2044,32 @@ class SecondReviewTest(Base):
         import struct
         from importlib import util
         tools = self.harness / "tools"
-        source = tools / "runrecord.py"
-        planted = compile("print('PLANTED: this is not runrecord.py')\n" + source.read_text(encoding="utf-8"),
-                          str(source), "exec")
-        about = source.stat()
-        cache = tools / "__pycache__" / f"runrecord.{sys.implementation.cache_tag}.pyc"
-        cache.parent.mkdir()
-        cache.write_bytes(util.MAGIC_NUMBER + bytes(4) + struct.pack("<II", int(about.st_mtime) & 0xFFFFFFFF,
-                                                                    about.st_size & 0xFFFFFFFF)
-                          + marshal.dumps(planted))
+        cache = tools / "__pycache__"
+        cache.mkdir()
+        names = sorted(path.stem for path in tools.glob("*.py"))
+        for name in names:                  # for every tool, bytecode that says so when it is run
+            source = tools / f"{name}.py"
+            planted = compile(f"print('PLANTED: this is not {name}.py')\n" + source.read_text(encoding="utf-8"),
+                              str(source), "exec")
+            about = source.stat()
+            (cache / f"{name}.{sys.implementation.cache_tag}.pyc").write_bytes(
+                util.MAGIC_NUMBER + bytes(4) + struct.pack("<II", int(about.st_mtime) & 0xFFFFFFFF,
+                                                           about.st_size & 0xFFFFFFFF) + marshal.dumps(planted))
         env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
-        control = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import runrecord",
+        control = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import textio",
                                   str(tools)], capture_output=True, text=True, env=env)
-        self.assertIn("PLANTED", control.stdout, control.stderr)        # the file is one Python would run
-        for words in (("run.py", "check"), ("run.py", "once"), ("status.py", "queue"), ("notify.py", "sweep"),
-                      ("backup.py", "show")):
+        self.assertIn("PLANTED", control.stdout, control.stderr)        # the files are ones Python would run
+        self.assertIn("run", names)
+        asked = [(f"{name}.py", "--help") for name in names]            # each tool reads its own source by itself
+        asked += [("run.py", "check"), ("run.py", "once"), ("status.py", "queue"), ("notify.py", "sweep"),
+                  ("backup.py", "show")]
+        for words in asked:
             if not (tools / words[0]).exists():
                 continue
             with self.subTest(words=words):
-                done = subprocess.run([sys.executable, str(tools / words[0]), *words[1:], "--harness",
-                                       str(self.harness)], capture_output=True, text=True, env=env, timeout=120)
+                more = [] if words[1] == "--help" else ["--harness", str(self.harness)]
+                done = subprocess.run([sys.executable, str(tools / words[0]), words[1], *more],
+                                      capture_output=True, text=True, env=env, timeout=120)
                 self.assertNotIn("PLANTED", done.stdout + done.stderr)
                 self.assertNotIn("Traceback", done.stderr)
 
@@ -2304,3 +2310,35 @@ class SecondReviewTest(Base):
         with mock.patch.object(run, "after", unreadable):
             run.settle(self.harness, {}, {}, {"role": "verifier"}, self.now, False, "runner", said.append)
         self.assertIn("could not be written down: the state cannot be used", said[0])
+
+    def test_a_runner_that_loops_goes_on_when_it_has_nowhere_to_say_what_went_wrong(self):
+        passes = []
+        self.addCleanup(run.STOP.__setitem__, "asked", run.STOP["asked"])
+
+        def flaky(harness):
+            passes.append(1)
+            if len(passes) == 1:
+                raise RuntimeError("one bad pass")
+            run.STOP["asked"] = True
+            return 0
+
+        def nowhere():
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(run, "once", flaky), mock.patch.object(run.signal, "signal"), \
+                mock.patch.object(run.textio, "safe_output"), mock.patch.object(run.traceback, "print_exc", nowhere):
+            code = run.main(["loop", "--harness", str(self.harness), "--every", "0.01"])
+        self.assertEqual((code, len(passes)), (0, 2))
+
+    def test_positive_control_a_record_whose_end_holds_no_run_is_not_read_as_a_day_without_runs(self):
+        path = runrecord.runs_path(self.harness)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        run_line = json.dumps({"role": "verifier", "start": self.now - 60, "end": self.now, "by": "runner"})
+        path.write_text(run_line + "\n", encoding="utf-8")
+        self.assertEqual((len(runrecord.read_runs(self.harness)[0]), runrecord.read_runs(self.harness)[1]), (1, None))
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("\n" * (runrecord.READ_BYTES + 10))       # the run is there, and out of what is read
+        found, problem = runrecord.read_runs(self.harness)
+        self.assertEqual(found, [])
+        self.assertIn("the runs before it cannot be counted", problem)
+        self.assertTrue(runrecord.damage(self.harness))
