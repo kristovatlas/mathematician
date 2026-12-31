@@ -865,5 +865,51 @@ class ThirdReviewTest(SetBase):
                 self.assertEqual(self.kept()["roles"]["verifer"], {"model": "one-more", "profiles": odd})
 
 
+class FourthReviewTest(SetBase):
+    """What a fourth review found: a save that could not look at the file it was about to replace."""
+
+    def test_positive_control_an_election_that_cannot_be_looked_at_is_not_replaced(self):
+        self.install("gpt-6.3-astra", "claude-fable-5-2")
+        self.file.chmod(0o600)                              # the human's own choice for this file
+        before = self.file.read_bytes()
+        self.addCleanup(os.umask, os.umask(0o022))
+        data = self.kept()
+        data["families"] = {"claude-fable-5-2": "another maker"}
+        real = os.lstat
+
+        def fails(target, *args, **kwargs):
+            if os.fspath(target) == os.fspath(self.file):
+                raise OSError(5, "Input/output error", os.fspath(target))
+            return real(target, *args, **kwargs)
+
+        with mock.patch.object(models.textio.os, "lstat", fails), self.assertRaises(SystemExit) as raised:
+            models.save(self.dest, data)
+        self.assertIn("the election was not saved", str(raised.exception))
+        self.assertIn("board/models.json is as it was", str(raised.exception))
+        self.assertEqual((self.file.read_bytes(), self.file.stat().st_mode & 0o777), (before, 0o600))
+        self.assertEqual(sorted(path.name for path in (self.dest / "board" / "metrics").glob("models.json.*")), [])
+        # the same through the command a person types
+        code = ("import os, sys\n"
+                f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+                "import models, textio\n"
+                "real = os.lstat\n"
+                "def fails(target, *args, **kwargs):\n"
+                "    if os.fspath(target).endswith('models.json'):\n"
+                "        raise OSError(5, 'Input/output error', os.fspath(target))\n"
+                "    return real(target, *args, **kwargs)\n"
+                "textio.os.lstat = fails\n"
+                "sys.exit(models.main(sys.argv[1:]))\n")
+        done = subprocess.run([sys.executable, "-c", code, "set", "--harness", str(self.dest), "--family",
+                               "claude-fable-5-2=another maker"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("the election was not saved", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual((self.file.read_bytes(), self.file.stat().st_mode & 0o777), (before, 0o600))
+        # the control: with a file that can be looked at, the same save is made and the permissions are kept
+        models.save(self.dest, data)
+        self.assertEqual(self.kept()["families"], {"claude-fable-5-2": "another maker"})
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+
+
 if __name__ == "__main__":
     unittest.main()
