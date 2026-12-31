@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
 
 try:
     import fcntl
@@ -33,6 +34,8 @@ except ImportError:                 # no file locks on this system: two writers 
 
 DAY = 86400
 READ_BYTES = 2**20
+LINE_BYTES = 2**16                  # no run is written in a longer line: the reader goes by the last megabyte
+LARGEST = 1e11                      # as a time, the year 5138; as a count, more than anything here counts
 SESSIONS_DIR = "metrics/sessions"   # inside the board: the default place for what sessions printed
 BY_HAND = "held back by hand"
 
@@ -54,7 +57,10 @@ def runs_path(harness):
 
 
 def number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
+    """A number that can be counted with: not true or false, not "not a
+    number", not infinite, and not so large that no time or count is meant."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
+            and -LARGEST <= value <= LARGEST)
 
 
 def fresh():
@@ -66,7 +72,10 @@ def parse_state(text):
     """The state that the text holds. ValueError says what is wrong with it.
     Nothing is guessed: a stop written in a form that cannot be read must
     not turn into no stop."""
-    found = json.loads(text)
+    try:
+        found = json.loads(text)
+    except RecursionError:
+        raise ValueError("it is nested too deeply to be read")
     if not isinstance(found, dict):
         raise ValueError("it does not hold one object")
     state = fresh()
@@ -158,21 +167,26 @@ def read_runs(harness):
         return [], None
     except OSError as exc:
         return [], f"{path} cannot be read: {exc}"
+    found, bad, long = [], 0, 0
     if size > READ_BYTES:
+        long += len(lines[0]) > LINE_BYTES if lines else 0
         lines = lines[1:]               # the first of them is cut somewhere in its middle
-    found, bad = [], 0
     for line in lines:
         if not line.strip():
             continue
+        long += len(line) > LINE_BYTES
         try:
             entry = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             entry = None
         if isinstance(entry, dict) and isinstance(entry.get("role"), str) and number(entry.get("start")):
             found.append(entry)
         else:
             bad += 1
     problem = f"{path}: {bad} line{'s' if bad != 1 else ''} cannot be read as a run" if bad else None
+    if problem is None and (long or (size > READ_BYTES and not found)):
+        # a line that long pushes the runs before it out of what is read: the day would count as empty
+        problem = f"{path}: it holds a line too long for a run, so the runs before it cannot be counted"
     return found, problem
 
 
@@ -189,9 +203,12 @@ def damage(harness):
 
 def append(harness, entry):
     path = runs_path(harness)
+    line = json.dumps(entry, sort_keys=True)
+    if len(line) > LINE_BYTES:
+        raise ValueError(f"the record of this run would be {len(line)} characters long; {LINE_BYTES} is the most")
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, sort_keys=True) + "\n")
+        handle.write(line + "\n")
         handle.flush()
         os.fsync(handle.fileno())
 

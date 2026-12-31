@@ -443,10 +443,13 @@ class InstallTest(unittest.TestCase):
         self.assertFalse((self.dest / "board" / "metrics" / "runs.jsonl").exists())
 
     def test_the_command_says_that_who_pays_for_a_session_is_the_user_s_to_set(self):
-        for words in (("--default-model", "Model A"), ()):          # said whether or not the install is ready
+        # said whether or not the install is ready
+        for words, ready in (((), False), (("--default-model", "Model A"), False),
+                             (("--default-model", "Model A", "--notify", "none"), True)):
             with self.subTest(words=words):
                 done = self.tool(str(self.dest), *words)
                 said = " ".join(done.stdout.split())
+                self.assertEqual("NOT READY" in said, not ready, said)
                 self.assertIn("Who pays for a session is set in each model's own tool, not here", said)
                 self.assertIn("Setting that up is your responsibility; the harness does not look at it and "
                               "does not warn about it", said)

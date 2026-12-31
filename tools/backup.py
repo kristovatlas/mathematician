@@ -70,6 +70,7 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True      # never leave __pycache__ inside a project
+sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/none"   # and run none that was left there
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_writes  # noqa: E402
 import runrecord  # noqa: E402
