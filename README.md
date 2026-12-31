@@ -263,7 +263,7 @@ Codex CLI 0.180.0, one session each:
           "argv": ["claude", "-p", "--model", "{model}", "--effort", "{effort}",
                    "--output-format", "json", "--no-session-persistence",
                    "--permission-mode", "acceptEdits", "--allowedTools",
-                   "Bash(python3 *) Bash(git *) Bash(ls *) Bash(cat *) Read Edit Write Glob Grep"],
+                   "Bash(python3 *) Bash(git *) Bash(ls *) Bash(cat *) Read Glob Grep"],
           "usage": "last-json"
         },
         "codex": {
@@ -281,6 +281,14 @@ The second was tried on the tool's default model; add `"--model",
 not pass the model. The options that say what a tool may do without
 asking are part of the launcher and are your decision: a session runs
 unattended with whatever you allow here. The runner adds nothing to them.
+
+The first list leaves out `Edit` and `Write` on purpose. Tried on
+2026-12-31 with the same version of Claude Code, one session each way:
+with `acceptEdits` alone the file tools wrote in the working directory
+and in a directory given with `--add-dir`, and were refused elsewhere;
+with `Edit` and `Write` named in the list as well, they wrote outside
+both. Neither is a wall. A program the session may run, such as
+`python3`, writes wherever your user can.
 
 **Who pays is set in each tool, not here.** The runner calls no model
 provider. It starts the tools you name, and each tool uses the login or
@@ -358,6 +366,21 @@ What the runner holds to, from outside any model:
   started that session yourself with `start`. It cannot tell your own edit
   from a role's, so change those files between sessions, or run `resume`
   afterwards.
+- **What only you may do.** The runner stops in the same way when the
+  record of sign-offs and limits (`board/gates.json`) changes while a
+  session runs, and when a session changes a path that the project
+  reserves in `board/reserved.json` (see `check_writes.py`). So sign a
+  bet between sessions, or run `resume` afterwards. `bets.py sign` and
+  `run.py resume` refuse in a session that the runner started.
+- **The machine and the branch.** Nothing is started, by a pass or by
+  hand, while `board/guard.json` cannot be used, or while a disk that it
+  marks `"must_be_mount"` is not mounted. Nothing is started on a working
+  tree that is on no branch, or, when `"push"` names a branch, on another
+  branch than that one. Give the runner a checkout of its own that stays
+  on that branch: every pass rewrites the status page there.
+- **A session nobody logged.** When a lead session made commits and left
+  no entry in its bet's log, the runner adds one, so the session counts
+  against the budget and waits for a drift check.
 - **What it started.** Once a session exists the runner does not let go of
   the project while it runs; if it cannot write down which session it
   started, it ends that session at once. Every run is marked as unfinished
@@ -522,7 +545,11 @@ role's judgment. The harness keeps the two apart.
 - *Whether a bet is open for work* (`bets.py check`). It is open only if
   the card's status line reads exactly `active`; a main bet carries your
   sign-off, and the card has not changed since then apart from that
-  status line and the history at its end; a small bet asks for no more
+  status line and the history at its end; a main bet has a finished
+  obstruction report that names the fingerprint of the card as it reads
+  now and that the direction review has handled; a card that was ever
+  signed has not changed since, whatever kind it now names; a small bet
+  asks for no more
   sessions than small bets are allowed; the session budget is not spent
   and the end date has not passed; no drift check since the last
   direction review said STOP, and fewer than two of the last five said
@@ -590,7 +617,8 @@ of this. The main ones:
   `bets.py check` is not stopped; the drift check and the status page are
   how you would find out. The runner prevents a little more: it does not
   start the lead on a closed bet, it ends a session at its time limit, and
-  it stops when a session changes the harness's own files. Inside its
+  it stops when a session changes the harness's own files, the record of
+  sign-offs or a path the project reserves. Inside its
   session a role can still do whatever its tool allows. A role with a
   shell can also change the scripts that check it. `install.py --verify`,
   run from this checkout, shows whether it did, and a runner run from

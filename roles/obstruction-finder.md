@@ -2,8 +2,10 @@
 
 **Runs:** before a main bet is signed off, and again when the direction
 review asks because a bet's measure of progress has stopped moving. The
-status page lists it as due for every proposed main bet that has no
-obstruction report.
+status page lists it as due for every main bet whose card, as it reads
+now, has no finished obstruction report: one that was never written, one
+that is still marked `INCOMPLETE`, and one that was written on an earlier
+version of the card.
 **May write:** new notes in `board/inbox/`, and scratch computations in
 the project.
 
@@ -34,7 +36,22 @@ method has a ceiling saves more than another month spent on the method.
 ## Output
 
 `board/inbox/obstruction-<date>-<bet>.md`, with the bet's id in the file
-name and one verdict:
+name.
+
+**Say which card you read.** Before you read the card, run
+`python3 ./tools/bets.py card <bet>` and put what it prints in the note,
+on a line of its own:
+
+    Card: <the fingerprint the command printed>
+
+The report counts for that version of the card and for no other. Without
+the line it counts for none: the human is not asked to sign the bet, and
+the bet stays closed. If the card changes while you work, your report is
+on the earlier card; say so in the note and end, and you will be asked
+again. Keep `INCOMPLETE:` as the first line until the report is finished:
+a report that still begins with it does not count either.
+
+Then one verdict:
 
 - **BLOCKED:** a proof, or an exact computation, that the method cannot
   close the bet.

@@ -69,7 +69,6 @@ NOT_BOARD = ("STATUS.md", "metrics/guard.jsonl", "metrics/notify-state.json", "m
              "metrics/checkin.json", "metrics/runs.jsonl", "metrics/runner-state.json")
 RUNS_SHOWN = 8
 SESSION_RECORD = re.compile(r"metrics/session-[^/]+\.json")
-OBSTRUCTION_NOTE = re.compile(r"obstruction-(?:\d{4}-\d{2}-\d{2}-)?(.+?)(?:\.md)?\Z", re.S)
 
 
 # the line that names a commit's role; check_writes.py reads it the same way
@@ -419,8 +418,7 @@ def gather(harness, now=None, days=None):
             seen = now
         alerts.append({"name": path.name, "line": first_line(read(path)), "age": max(0, now - seen)})
     data["alerts"] = alerts
-    data["to_sign"] = [b for b in data["bets"] if b["kind"] == "main" and b["signed"] != "yes"
-                       and b["status"].startswith(("proposed", "active"))]
+    data["to_sign"] = [b for b in data["bets"] if bets.awaits_signature(b)]
 
     direction = read(board / "DIRECTION.md")
     parts = sections(direction)
@@ -489,13 +487,6 @@ def gather(harness, now=None, days=None):
                       "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
     inbox = board / "inbox"
-    # which bets have an obstruction report, and whether it still waits in the inbox
-    data["obstruction_reports"] = {}
-    for folder, where in ((inbox / "done", "handled"), (inbox, "waiting")):
-        for path in folder.iterdir() if folder.is_dir() else []:
-            match = OBSTRUCTION_NOTE.match(path.name) if path.name.startswith("obstruction-") else None
-            if match:
-                data["obstruction_reports"][match.group(1)] = where
     requests = set(notify.open_alerts(harness))
     for path in sorted(inbox.iterdir()) if inbox.is_dir() else []:
         if path.is_file() and path not in requests and path.name != "README.md":
@@ -530,11 +521,14 @@ def queue(data):
                                        f"session{'s' if bet['unchecked'] != 1 else ''} without a drift check"))
         for reason in bet["needs_review"]:
             out.append(("direction-review", f"bet {bet['id']}: {reason}"))
-        if bet["kind"] == "main" and bet["status"] == "proposed":
-            report = data["obstruction_reports"].get(bet["id"])
-            if report is None:
-                out.append(("obstruction-finder", f"main bet {bet['id']} is proposed and has no obstruction report"))
-            elif report == "handled" and bet["signed"] == "yes":
+        if bet["kind"] == "main" and bet["status"] in ("proposed", "active"):
+            # the report is for the card as it reads now: one that is unfinished, or that was written on
+            # another version of the card, is asked for again (bets.py says how a report names its card)
+            report = bet.get("report")
+            if report in ("none", "incomplete", "other card"):
+                out.append(("obstruction-finder", f"main bet {bet['id']} is {bet['status']} and "
+                                                  f"{bets.REPORTS[report]}"))
+            elif report == "handled" and bet["signed"] == "yes" and bet["status"] == "proposed":
                 out.append(("direction-review", f"main bet {bet['id']} is signed off and its obstruction report has "
                                                 f"been handled: decide whether it becomes active"))
     due = data["direction"]["review_due"]
@@ -703,8 +697,8 @@ def build(data):
     needs = []
     for bet in data["to_sign"]:
         why = ("was changed after you signed it off" if bet["signed"] == "changed" else "is not signed off")
-        needs.append(f"Main bet **{bet['id']}** ({bet['title']}) {why}. To sign it as it reads now: "
-                     f"bets.py sign {bet['id']} --by YOUR-NAME")
+        needs.append(f"{'Main bet' if bet['kind'] == 'main' else 'Bet'} **{bet['id']}** ({bet['title']}) {why}. "
+                     f"To sign it as it reads now: bets.py sign {bet['id']} --by YOUR-NAME")
     guard_record = data["guard"] or {}
     findings = [f for f in guard_record.get("findings", []) if isinstance(f, dict)] \
         if isinstance(guard_record.get("findings"), list) else []
@@ -793,7 +787,7 @@ def build(data):
                        [[f"{b['id']}: {b['title']}", b["kind"], b["status"],
                          f"{b['sessions']} of {b['budget'] if b['budget'] is not None else '?'}",
                          signed[b["signed"]] + (f" ({b['signed_by']})" if b["signed_by"] else "")
-                         if b["kind"] == "main" else "not needed",
+                         if b["kind"] == "main" or b["signed"] == "changed" else "not needed",
                          b["last_verdict"], "yes" if b["open"] else "no: " + "; ".join(b["closed"])]
                         for b in data["bets"]]))
     else:

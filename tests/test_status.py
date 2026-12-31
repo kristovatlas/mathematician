@@ -16,6 +16,7 @@ import notify  # noqa: E402
 import status  # noqa: E402
 
 os.environ.setdefault("GIT_CEILING_DIRECTORIES", str(Path(tempfile.gettempdir()).resolve()))
+os.environ.pop("MATHEMATICIAN_ROLE", None)      # these tests sign as the human does: outside any session
 
 try:                                    # a file name the file system of this locale may not be able to hold
     os.fsencode("café.md")
@@ -68,6 +69,13 @@ class Base(unittest.TestCase):
         (folder / "checks.md").write_text(f"# Checks on bet {name}\n")
         return folder
 
+    def report(self, name="b1", where="done", day="2030-01-01"):
+        """A finished obstruction report on the card of `name` as it reads now; handled unless `where` is ""."""
+        card = (self.board / "bets" / name / "card.md").read_text()
+        path = self.board / "inbox" / where / f"obstruction-{day}-{name}.md"
+        path.write_text(f"Card: {bets.digest(card)}\n\nNONE FOUND for {name}\n")
+        return path
+
     def log(self, folder, title):
         with open(folder / "log.md", "a") as handle:
             handle.write(f"\n## {title}\n\nDid: x\n")
@@ -115,6 +123,10 @@ class PageTest(Base):
         self.add_bet("b3", "proposed", "small")
         self.add_bet("b4", "active")
         self.add_bet("b5", "closed")
+        self.add_bet("b6", "proposed")
+        for name in ("b1", "b2", "b4"):
+            self.report(name)
+        self.report("b6", where="")                 # written, and not yet handled by the direction review
         bets.sign(self.harness, "b4", "A Human")
         needs = self.section(self.page(), "Needs you")
         self.assertIn("ALERT-2030-01-01-disk.md", needs)
@@ -125,10 +137,20 @@ class PageTest(Base):
         self.assertNotIn("**b3**", needs)
         self.assertNotIn("**b4**", needs)
         self.assertNotIn("**b5**", needs)
+        self.assertNotIn("**b6**", needs)           # you are asked once its report has been handled, not before
         self.assertNotIn("Nothing is waiting", needs)
         card = self.board / "bets" / "b4" / "card.md"
         card.write_text(card.read_text().replace("Sessions: 5", "Sessions: 40"))
+        # the report was on the card before the change: the finder is asked first, and you after it
+        self.assertNotIn("**b4**", self.section(self.page(), "Needs you"))
+        self.assertIn("main bet b4 is active and its obstruction report was written on another version",
+                      " ".join(reason for role, reason in status.queue(self.data()) if role == "obstruction-finder"))
+        self.report("b4", day="2030-01-02")
         self.assertIn("Main bet **b4** (round widgets) was changed after you signed it off.",
+                      self.section(self.page(), "Needs you"))
+        small = self.board / "bets" / "b4" / "card.md"
+        small.write_text(small.read_text().replace("Kind: main", "Kind: small"))
+        self.assertIn("Bet **b4** (round widgets) was changed after you signed it off.",
                       self.section(self.page(), "Needs you"))
 
     def test_positive_control_a_machine_alert_is_never_under_nothing_is_waiting(self):
@@ -566,6 +588,8 @@ class QueueTest(Base):
         folder = self.add_bet("b1", "active")
         self.assertNotIn("lead", self.roles())
         bets.sign(self.harness, "b1", "A Human")
+        self.assertNotIn("lead", self.roles())      # signed, and no obstruction report on its card yet
+        self.report("b1")
         self.assertEqual(self.roles()["lead"], ["bet b1 is open for work (0 of 5 sessions used)"])
         self.log(folder, "one")
         self.log(folder, "two")
@@ -579,11 +603,33 @@ class QueueTest(Base):
         self.assertIn("bet b1: the last drift check said STOP", due["direction-review"])
 
     def test_a_proposed_main_bet_waits_for_an_obstruction_report(self):
-        self.add_bet("b1", "proposed")
-        self.assertEqual(self.roles()["obstruction-finder"], ["main bet b1 is proposed and has no obstruction report"])
-        (self.board / "inbox" / "obstruction-2030-01-01-b1.md").write_text("none found\n")
+        folder = self.add_bet("b1", "proposed")
+        none = "main bet b1 is proposed and no obstruction report has been written on it"
+        self.assertEqual(self.roles()["obstruction-finder"], [none])
+        self.assertNotIn("**b1**", self.section(self.page(), "Needs you"))      # nobody is asked to sign yet
+        note = self.board / "inbox" / "obstruction-2030-01-01-b1.md"
+        note.write_text("none found\n")             # it does not say which card it was written on
+        self.assertIn("another version of the card, or does not say which", self.roles()["obstruction-finder"][0])
+        note.write_text(f"INCOMPLETE: the look-alike is not checked\n\nCard: {bets.digest((folder / 'card.md').read_text())}\n")
+        self.assertEqual(self.roles()["obstruction-finder"],
+                         ["main bet b1 is proposed and its obstruction report is marked INCOMPLETE"])
+        self.report("b1", where="")
         self.assertNotIn("obstruction-finder", self.roles())
         self.add_bet("b2", "proposed", "small")
+        self.assertNotIn("obstruction-finder", self.roles())
+
+    def test_positive_control_a_card_changed_after_its_report_is_reported_on_again(self):
+        folder = self.add_bet("b1", "proposed")
+        self.report("b1")
+        self.assertNotIn("obstruction-finder", self.roles())
+        self.assertIn("**b1**", self.section(self.page(), "Needs you"))
+        card = folder / "card.md"
+        card.write_text(card.read_text().replace("Sessions: 5", "Sessions: 50"))
+        self.assertIn("main bet b1 is proposed and its obstruction report was written on another version",
+                      self.roles()["obstruction-finder"][0])
+        self.assertNotIn("**b1**", self.section(self.page(), "Needs you"))
+        # the status line and the history are outside what a report covers, as they are outside a sign-off
+        card.write_text(card.read_text().replace("Sessions: 50", "Sessions: 5") + "2030-01-02 reviewed.\n")
         self.assertNotIn("obstruction-finder", self.roles())
 
     def test_positive_control_a_note_calls_the_role_that_handles_it(self):
@@ -638,13 +684,13 @@ class QueueTest(Base):
         for name in ("b1", "b10", "b1-alt"):
             self.add_bet(name, "proposed", "main")
         done = self.board / "inbox" / "done"
-        (done / "obstruction-2030-01-01-b10.md").write_text("NONE FOUND for b10\n")
+        self.report("b10")
+        none = "main bet {} is proposed and no obstruction report has been written on it"
         due = self.roles()["obstruction-finder"]
-        self.assertEqual(sorted(due), ["main bet b1 is proposed and has no obstruction report",
-                                       "main bet b1-alt is proposed and has no obstruction report"])
-        (self.board / "inbox" / "obstruction-2030-01-02-b1.md").write_text("FOUND for b1\n")
-        self.assertEqual(self.roles()["obstruction-finder"], ["main bet b1-alt is proposed and has no obstruction report"])
-        (done / "obstruction-b1-alt.md").write_text("NONE FOUND\n")                       # no date in the name
+        self.assertEqual(sorted(due), [none.format("b1"), none.format("b1-alt")])
+        self.report("b1", where="", day="2030-01-02")
+        self.assertEqual(self.roles()["obstruction-finder"], [none.format("b1-alt")])
+        self.report("b1-alt").rename(done / "obstruction-b1-alt.md")                      # no date in the name
         self.assertNotIn("obstruction-finder", self.roles())
 
     def test_positive_control_a_signed_proposal_with_its_report_handled_goes_to_the_review(self):
@@ -655,8 +701,7 @@ class QueueTest(Base):
         def review():
             return [reason for reason in self.roles().get("direction-review", []) if "b1" in reason]
         self.assertEqual(review(), [])
-        note = self.board / "inbox" / "obstruction-2030-01-01-b1.md"
-        note.write_text("NONE FOUND for b1\n")
+        note = self.report("b1", where="")
         self.assertEqual(review(), [])                           # the note itself brings the review, below
         self.assertIn("1 note waiting in the inbox", " ".join(self.roles()["direction-review"]))
         note.rename(self.board / "inbox" / "done" / note.name)

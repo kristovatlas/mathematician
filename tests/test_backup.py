@@ -360,8 +360,9 @@ class PushTest(PushBase):
         self.pushing()
         self.git("checkout", "-q", "--detach")
         code, said = self.once(self.now)
-        self.assertEqual(code, 0, said)
+        self.assertEqual(code, 1, said)             # and no session is started there either
         self.assertIn("run: NOT BACKED UP: " + backup.NO_BRANCH, said)
+        self.assertIn("run: NOT READY: the working tree is on no branch", said)
         self.assertEqual(subprocess.run(["git", "-C", str(self.remote), "for-each-ref"], capture_output=True,
                                         text=True).stdout, "")
 

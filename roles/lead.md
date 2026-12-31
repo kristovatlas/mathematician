@@ -59,7 +59,11 @@ Work one bet: the one you were started on, or the main bet named in
   why it was retired before you try it again.
 - **Every session gets a log entry,** also one that found nothing. The
   budget is counted in log entries, and work without an entry is treated
-  by the drift check as work outside the bet.
+  by the drift check as work outside the bet. Write the entry early and
+  add to it: when a session that made commits ends without one, the
+  runner adds an entry that says so, and the session counts all the same.
+  If you find such an entry of the runner's in the log and not yet in a
+  commit, commit it with yours.
 
 ## Log entry
 

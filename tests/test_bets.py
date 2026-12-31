@@ -13,6 +13,7 @@ import bets  # noqa: E402
 import install  # noqa: E402
 
 os.environ.setdefault("GIT_CEILING_DIRECTORIES", str(Path(tempfile.gettempdir()).resolve()))
+os.environ.pop("MATHEMATICIAN_ROLE", None)      # these tests sign as the human does: outside any session
 
 CARD = """# Bet {id}: round widgets
 
@@ -43,7 +44,7 @@ class Base(unittest.TestCase):
         install.install(self.harness)
         self.now = time.mktime((2030, 6, 15, 12, 0, 0, 0, 0, 0)) - time.timezone
 
-    def bet(self, name="b1", status="active", kind="main", sessions="5", until="", logged=0):
+    def bet(self, name="b1", status="active", kind="main", sessions="5", until="", logged=0, report=True):
         folder = self.harness / "board" / "bets" / name
         folder.mkdir(exist_ok=True)
         (folder / "card.md").write_text(CARD.format(id=name, status=status, kind=kind, sessions=sessions,
@@ -51,7 +52,19 @@ class Base(unittest.TestCase):
         (folder / "log.md").write_text(f"# Log for bet {name}\n")
         (folder / "checks.md").write_text(f"# Checks on bet {name}\n")
         self.log(logged, name)
+        if report and kind == "main":       # a main bet is open only with a handled report on its card
+            self.report(name)
         return folder
+
+    def report(self, name="b1", where="done", text=None, day="2030-06-01"):
+        """An obstruction report on the card as it reads now: handled (in done/) unless `where` is ""."""
+        folder = self.harness / "board" / "inbox" / where
+        folder.mkdir(exist_ok=True)
+        path = folder / f"obstruction-{day}-{name}.md"
+        fingerprint = bets.digest((self.harness / "board" / "bets" / name / "card.md").read_text())
+        path.write_text(f"# Obstruction report on {name}\n\nCard: {fingerprint}\n\nNONE FOUND: tried a look-alike.\n"
+                        if text is None else text)
+        return path
 
     def log(self, count=1, name="b1"):
         with open(self.harness / "board" / "bets" / name / "log.md", "a") as handle:
@@ -127,7 +140,11 @@ class SignOffTest(Base):
         self.card().write_text(self.card().read_text().replace("Sessions: 5", "Sessions: 8"))
         self.assertFalse(self.state()["open"])
         bets.sign(self.harness, "b1", "A Human")
-        self.assertTrue(self.state()["open"])
+        # signed again, and still closed: the obstruction report was written on the card before the change
+        self.assertFalse(self.state()["open"])
+        self.assertIn("another version of the card", self.reasons())
+        self.report(day="2030-06-02")
+        self.assertTrue(self.state()["open"], self.reasons())
         with self.assertRaises(SystemExit):
             bets.sign(self.harness, "no-such-bet", "A Human")
         with self.assertRaises(SystemExit):
@@ -166,6 +183,148 @@ class SignOffTest(Base):
         bets.sign(self.harness, "b1", "A Human")
         self.card().write_bytes(self.card().read_text().replace("\n", "\r\n").encode())
         self.assertTrue(self.state()["open"], self.reasons())
+
+
+class ObstructionReportTest(Base):
+    """A main bet is open only with a finished report on the card as it reads now, handled by the review."""
+
+    def signed(self, **more):
+        self.bet(report=False, **more)
+        bets.sign(self.harness, "b1", "A Human")
+
+    def test_positive_control_a_signed_active_main_bet_without_a_report_is_closed(self):
+        self.signed()
+        self.assertEqual(self.state()["report"], "none")
+        self.assertFalse(self.state()["open"])
+        self.assertIn("no obstruction report has been written on it", self.reasons())
+        self.report()
+        self.assertEqual(self.state()["report"], "handled")
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_a_report_that_waits_in_the_inbox_does_not_open_the_bet(self):
+        self.signed()
+        waiting = self.report(where="")
+        self.assertEqual(self.state()["report"], "waiting")
+        self.assertIn("waits in the inbox for the direction review", self.reasons())
+        (self.harness / "board" / "inbox" / "done").mkdir(exist_ok=True)
+        waiting.rename(self.harness / "board" / "inbox" / "done" / waiting.name)
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_positive_control_an_unfinished_report_does_not_count(self):
+        self.signed()
+        fingerprint = bets.digest(self.card().read_text())
+        for first in ("INCOMPLETE: calculations pending", "# INCOMPLETE: the look-alike is not checked yet",
+                      "\n\nINCOMPLETE\n"):
+            with self.subTest(first=first):
+                self.report(text=f"{first}\n\nCard: {fingerprint}\n")
+                self.assertEqual(self.state()["report"], "incomplete")
+                self.assertIn("marked INCOMPLETE", self.reasons())
+        self.report(text=f"# Report\n\nCard: {fingerprint}\n\nThe earlier draft was INCOMPLETE; this one is not.\n")
+        self.assertEqual(self.state()["report"], "handled")
+
+    def test_positive_control_a_report_on_another_card_does_not_count(self):
+        self.signed()
+        for text in ("NONE FOUND. Examined the first method.\n",          # it does not say which card
+                     f"Card: {'0' * 64}\n\nNONE FOUND\n",                 # another card
+                     f"Card: {bets.digest(self.card().read_text())[:11]}\n",     # too short to name one
+                     f"The card: {bets.digest(self.card().read_text())}\n",      # not the line
+                     f"    Card: {bets.digest(self.card().read_text())}\n"):     # quoted, not stated
+            with self.subTest(text=text):
+                self.report(text=text)
+                self.assertEqual(self.state()["report"], "other card")
+                self.assertFalse(self.state()["open"])
+        self.report(text=f"Card: {bets.digest(self.card().read_text())[:12]}\n\nCEILING: see below\n")
+        self.assertEqual(self.state()["report"], "handled")
+
+    def test_a_changed_card_needs_a_new_report_and_a_new_status_line_does_not(self):
+        self.signed(status="proposed")
+        self.report()
+        self.card().write_text(self.card().read_text().replace("Status: proposed", "Status: active")
+                               + "2030-06-02 active after the sign-off.\n")
+        self.assertTrue(self.state()["open"], self.reasons())
+        self.card().write_text(self.card().read_text().replace("Every widget is round.", "Every widget is square."))
+        self.assertEqual(self.state()["report"], "other card")
+        bets.sign(self.harness, "b1", "A Human")
+        self.assertFalse(self.state()["open"])
+        self.report(day="2030-06-03")
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_the_report_of_one_bet_is_not_the_report_of_another(self):
+        self.signed()
+        self.bet("b10", report=False)
+        fingerprint = bets.digest(self.card().read_text())
+        done = self.harness / "board" / "inbox" / "done"
+        done.mkdir(exist_ok=True)
+        for name in ("obstruction-2030-06-01-b10.md", "obstruction-2030-06-01-b1-old.md", "note-obstruction-b1.md",
+                     "obstruction-b11.md"):
+            (done / name).write_text(f"Card: {fingerprint}\n")
+        self.assertEqual(self.state()["report"], "none")
+        (done / "obstruction-b1").write_text(f"Card: {fingerprint}\n")    # no date and no ending: still b1's
+        self.assertEqual(self.state()["report"], "handled")
+
+    def test_with_several_reports_the_one_that_got_furthest_counts(self):
+        self.signed()
+        self.report()                                                       # handled, on this card
+        self.report(where="", day="2030-06-09", text="INCOMPLETE: asked again because the measure stalled\n")
+        self.assertEqual(self.state()["report"], "handled")
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_a_small_bet_needs_no_report(self):
+        self.bet(kind="small", report=False)
+        self.assertEqual(self.state()["report"], "-")
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_the_card_command_prints_the_fingerprint_a_report_repeats(self):
+        self.signed()
+        done = self.tool("card", "b1")
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, bets.digest(self.card().read_text())))
+        self.report(text=f"Card: {done.stdout.strip()}\n")
+        self.assertTrue(self.state()["open"], self.reasons())
+        self.assertNotEqual(self.tool("card", "no-such-bet").returncode, 0)
+        signed = self.tool("sign", "b1", "--by", "A Human")
+        self.assertNotIn("stays closed", signed.stdout)
+        self.bet("b2", report=False)
+        self.assertIn("note: the bet stays closed for work all the same: no obstruction report",
+                      self.tool("sign", "b2", "--by", "A Human").stdout)
+
+
+class WhoSignsTest(Base):
+    def in_session(self, *args, role="direction-review"):
+        return subprocess.run([sys.executable, str(self.harness / "tools" / "bets.py"), *args], capture_output=True,
+                              text=True, env=dict(os.environ, MATHEMATICIAN_ROLE=role))
+
+    def test_positive_control_the_human_signs_and_a_session_of_the_runner_does_not(self):
+        self.bet()
+        refused = self.in_session("sign", "b1", "--by", "A Human")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Nothing was signed", refused.stderr)
+        self.assertEqual(json.loads((self.harness / "board" / "gates.json").read_text())["signed"], {})
+        self.assertFalse(self.state()["open"])
+        clean = {name: value for name, value in os.environ.items() if name != "MATHEMATICIAN_ROLE"}
+        done = subprocess.run([sys.executable, str(self.harness / "tools" / "bets.py"), "sign", "b1", "--by",
+                               "A Human"], capture_output=True, text=True, env=clean)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.state()["open"], self.reasons())
+
+    def test_the_other_commands_still_work_in_a_session(self):
+        self.bet()
+        for args in (("list",), ("check", "b1"), ("mark", "b1"), ("card", "b1")):
+            with self.subTest(args=args):
+                self.assertNotIn("Nothing was signed", self.in_session(*args).stderr)
+        self.assertEqual(self.in_session("card", "b1").returncode, 0)
+
+    def test_positive_control_a_signed_card_rewritten_as_a_small_bet_stays_closed(self):
+        self.bet(sessions="4")
+        bets.sign(self.harness, "b1", "A Human")
+        self.assertTrue(self.state()["open"])
+        self.card().write_text(self.card().read_text().replace("Kind: main", "Kind: small")
+                               .replace("Every widget is round.", "Most widgets are round."))
+        current = self.state()
+        self.assertEqual((current["kind"], current["signed"], current["open"]), ("small", "changed", False))
+        self.assertIn("changed after the human signed it off", self.reasons())
+        # a card that was never signed is a small bet like any other
+        self.bet("s1", kind="small", sessions="4")
+        self.assertTrue(self.state("s1")["open"], self.reasons("s1"))
 
 
 class CardRulesTest(Base):

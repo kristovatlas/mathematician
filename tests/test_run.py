@@ -12,6 +12,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
+import bets  # noqa: E402
 import guard  # noqa: E402
 import install  # noqa: E402
 import models  # noqa: E402
@@ -21,6 +22,7 @@ import runrecord  # noqa: E402
 import status  # noqa: E402
 
 os.environ.setdefault("GIT_CEILING_DIRECTORIES", str(Path(tempfile.gettempdir()).resolve()))
+os.environ.pop("MATHEMATICIAN_ROLE", None)      # these tests sign as the human does: outside any session
 
 CARD = "# Bet {id}: round widgets\n\nStatus: {status}\nKind: {kind}\n{more}\n## Budget\n\nSessions: 5\n\n## History\n\n"
 
@@ -159,6 +161,13 @@ class Base(unittest.TestCase):
         (folder / "log.md").write_text(f"# Log for bet {name}\n")
         (folder / "checks.md").write_text(f"# Checks on bet {name}\n")
         return folder
+
+    def report(self, name="b1"):
+        """A finished obstruction report on the card of `name` as it reads now, handled by the review."""
+        done = self.board / "inbox" / "done"
+        done.mkdir(exist_ok=True)
+        card = (self.board / "bets" / name / "card.md").read_text()
+        (done / f"obstruction-2030-01-01-{name}.md").write_text(f"Card: {bets.digest(card)}\n\nNONE FOUND\n")
 
     def note(self, name="verify-2030-01-01-r1.md"):
         (self.board / "inbox" / name).write_text("please look at result R1\n")
@@ -695,15 +704,15 @@ class WatchTest(Base):
         self.once()
         self.assertEqual(self.runs()[0]["outside"], 0, self.runs()[0]["notes"])
 
-    def test_a_sign_off_recorded_during_a_session_is_told_and_does_not_stop_the_runner(self):
+    def test_a_sign_off_recorded_during_a_session_stops_the_runner_and_is_told(self):
         self.note()
         self.commit("a note")
         self.plan({"verifier": [{"write": "harness/board/gates.json", "text": "\n"}] + self.handles_note()})
         self.once()
         record = self.runs()[0]
         self.assertTrue(record["signoffs_changed"])
-        self.assertIsNone(self.state()["halted"])
-        self.assertIn("a sign-off changed during a session", self.sink.read_text(encoding="utf-8"))
+        self.assertIn("board/gates.json", self.state()["halted"]["why"])
+        self.assertIn("Waiting for you: 1 stopped runner", self.sink.read_text(encoding="utf-8"))
 
     def test_positive_control_run_from_a_checkout_the_runner_stops_when_the_install_differs_from_it(self):
         self.note()
@@ -1103,12 +1112,19 @@ class PassWorkTest(Base):
         finally:
             run.release(held)
 
-    def test_a_guard_that_cannot_run_is_said_and_does_not_stop_the_pass(self):
+    def test_a_guard_that_cannot_run_is_said_and_the_rest_of_the_pass_is_done_but_no_role_is_started(self):
         (self.board / "guard.json").write_text("{")
         self.note()
         self.commit("a note")
+        os.unlink(self.board / "STATUS.md")
         code, said = self.once()
         self.assertIn("run: the guard could not be run:", said)
+        self.assertTrue((self.board / "STATUS.md").is_file())        # the page is still written
+        # nothing says how the machine stands, so no role is started on it
+        self.assertIn("run: NOT READY: board/guard.json cannot be used", said)
+        self.assertEqual((code, self.calls()), (1, []))
+        (self.board / "guard.json").write_text(json.dumps({"disks": [], "repos": []}) + "\n")
+        code, said = self.once()
         self.assertIn("run: starting verifier", said)
 
 
@@ -1453,6 +1469,8 @@ class ReviewTest(Base):
         self.assertEqual(run.bet_for_lead(data)["id"], "a9")    # zz is no bet and b1 is not signed
         subprocess.run([sys.executable, str(self.harness / "tools" / "bets.py"), "sign", "b1", "--by", "A Person"],
                        check=True, capture_output=True)
+        self.assertEqual(run.bet_for_lead(status.gather(self.harness))["id"], "a9")    # signed, and no report yet
+        self.report("b1")
         self.assertEqual(run.bet_for_lead(status.gather(self.harness))["id"], "b1")
         self.direction("")
         self.assertEqual(status.gather(self.harness)["direction"]["lead_bets"], [])

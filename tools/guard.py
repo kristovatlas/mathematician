@@ -381,6 +381,10 @@ def settings(given=None, base=None, where="settings"):
         elif name == "disk_critical":
             if not isinstance(value, dict) or set(value) - set(DEFAULTS[name]):
                 raise SystemExit(f"{name}: expected only {sorted(DEFAULTS[name])}")
+            for key, limit in value.items():
+                # a limit written as text ("98") would be compared with a number, and the check would fail
+                if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+                    raise SystemExit(f"{name}: {key} must be a number")
             cfg[name] = dict(DEFAULTS[name], **value)
         else:
             cfg[name] = json.loads(json.dumps(value))
@@ -391,6 +395,8 @@ def settings(given=None, base=None, where="settings"):
         for item in cfg[name]:
             if not isinstance(item, dict) or not isinstance(item.get("path"), str) or set(item) - set(allowed):
                 raise SystemExit(f"{name}: each entry needs a \"path\" and may have only {sorted(allowed)}")
+            if not isinstance(item.get("must_be_mount", False), bool):
+                raise SystemExit(f"{name}: \"must_be_mount\" is true or false")
             item["path"] = str((base / item["path"]).resolve())
             for key, default in allowed.items():
                 if default:
@@ -415,15 +421,26 @@ def load_config(path):
     return settings(given, path.resolve().parent, str(path))
 
 
+# Each check with the name its findings carry. A check that fails is reported under that same name: whoever
+# acts on "disk" must see a disk check that could not be made as well as one that found a full disk. The
+# functions are named, and looked up when the checks run, so that one of them can be replaced from outside.
+CHECKS = (("check_disks", "disk"), ("check_memory", "memory"), ("check_load", "load"), ("check_jobs", "jobs"),
+          ("check_processes", "processes"), ("check_repos", "repo"))
+
+
 def run_checks(cfg):
     findings = []
-    for check in (check_disks, check_memory, check_load, check_jobs, check_processes, check_repos):
+    for function, name in CHECKS:
         try:
-            findings.extend(check(cfg))
+            findings.extend(globals()[function](cfg))
         except Exception as exc:  # a check that fails must be seen, not swallowed
-            findings.append(finding("alert", check.__name__.replace("check_", ""),
-                                    f"the check itself failed: {exc!r}"))
+            findings.append(finding("alert", name, f"the check itself failed: {exc!r}", id="check"))
     return findings
+
+
+def not_mounted(cfg):
+    """The configured disks that must be a mounted volume and are not."""
+    return [disk["path"] for disk in cfg["disks"] if disk.get("must_be_mount") and not os.path.ismount(disk["path"])]
 
 
 def write_log(path, findings):

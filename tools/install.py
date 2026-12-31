@@ -430,6 +430,9 @@ def main(argv=None):
     print("\nStill to do by hand:")
     print(f"- {harness / 'board' / 'guard.json'} watches only this project's disk and repository. Add your "
           f"scratch volume and the directories that hold jobs.")
+    print(f"- If the project has files that no role should write, such as a log only you add to or a list of "
+          f"priorities, name them in {harness / 'board' / 'reserved.json'}; check_writes.py --help has the "
+          f"format. The runner stops when a session changes one.")
     print("- Schedule the runner's pass, for example every five minutes from cron. Each pass runs the guard "
           "and the sweep and rewrites the status page. It starts roles only once board/runner.json says "
           "\"enabled\": true and names a launcher for them; see run.py --help.")
