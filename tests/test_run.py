@@ -332,6 +332,8 @@ class LimitsTest(Base):
         self.assertLess(time.time() - began, 30)
         self.assertIn("verifier ended: timeout", said)
         self.assertEqual(self.runs()[0]["outcome"], "timeout")
+        # it was ended by the runner: it is not said to have ended and left something running
+        self.assertFalse(any("left processes" in note for note in self.runs()[0]["notes"]), self.runs()[0]["notes"])
         pid = int(pid_file.read_text())
         deadline = time.time() + 10
         while not gone(pid) and time.time() < deadline:
@@ -2474,6 +2476,26 @@ class ThirdReviewTest(Base):
         self.plan({"verifier": self.handles_note()})
         self.assertIn("run: verifier ended: ok", self.once()[1])
 
+    def test_positive_control_git_failing_to_say_what_it_ignores_starts_nothing(self):
+        self.note()
+        self.commit("a note")
+        self.plan({"verifier": self.handles_note()})
+        real = subprocess.run
+
+        def fails(argv, *args, **kwargs):
+            if "check-ignore" in argv:
+                return subprocess.CompletedProcess(argv, 128, b"", b"fatal: the index cannot be read\n")
+            return real(argv, *args, **kwargs)
+
+        with mock.patch.object(run.subprocess, "run", fails):
+            code, said = self.once()
+        self.assertEqual(code, 1, said)
+        self.assertIn("NOT READY: ", said)
+        self.assertIn("git could not say whether it ignores harness/board/metrics/runs.jsonl: fatal: the index "
+                      "cannot be read", said)
+        self.assertEqual(self.calls(), [])                  # not taken for "ignored", and nothing was started
+        self.assertIn("run: verifier ended: ok", self.once()[1])        # the control: asked for real, it starts
+
     def test_positive_control_a_project_without_a_first_commit_starts_nothing(self):
         other = Path(self.tmp.name) / "new project"
         other.mkdir()
@@ -2811,18 +2833,22 @@ class ThirdReviewTest(Base):
         self.assertIn("This session is for bet b2.", self.calls()[0]["stdin"])
 
     def test_positive_control_text_that_cannot_be_written_does_not_empty_the_status_page(self):
-        path = self.board / "models.json"
-        path.write_text(path.read_text().replace('"Checker 2"', '"Checker\\udcfe 2"'))     # half of a pair
-        self.commit("an election with a name that is no text")
+        # Half of a character pair is what a byte that is no text becomes, in the name of a file for
+        # one. Here it stands in the reason for a stop, which every page shows.
+        why = "a session changed the harness's own files: roles/odd\udcfe.md"
+        runrecord.change_state(self.harness, lambda state: state.update(halted={"ts": self.now, "why": why}))
+        self.assertEqual(self.state()["halted"]["why"], why)
         page = self.board / "STATUS.md"
         html = Path(self.tmp.name) / "page.html"
         self.settings(status_html=str(html))
-        self.once()
+        code, said = self.once()
+        self.assertNotIn("could not be written", said)
         for written in (page, html):
             text = written.read_bytes().decode("utf-8")
-            self.assertIn("Checker\\udcfe 2", text)
+            self.assertIn("roles/odd\\udcfe.md", text)
             self.assertGreater(len(text), 500)
         page.write_text("the page before\n")
+        html.write_text("the page before\n")
         self.assertEqual(status.main(["--harness", str(self.harness), "--html", str(html)]), 0)
-        self.assertIn("Checker\\udcfe 2", page.read_text(encoding="utf-8"))
-        self.assertIn("Checker\\udcfe 2", html.read_text(encoding="utf-8"))
+        self.assertIn("roles/odd\\udcfe.md", page.read_text(encoding="utf-8"))
+        self.assertIn("roles/odd\\udcfe.md", html.read_text(encoding="utf-8"))

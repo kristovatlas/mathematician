@@ -1,4 +1,5 @@
 import errno
+import io
 import os
 import stat
 import subprocess
@@ -176,7 +177,15 @@ class WriteWholeTest(unittest.TestCase):
         with mock.patch.object(sys, "stderr", Full()):
             textio.complain("something went wrong")
         with mock.patch.object(sys, "stderr", None), mock.patch.object(sys, "stdout", Full()):
-            textio.complain("and with no stream at all")        # it does not turn to the other stream either
+            textio.complain("and with no stream at all")
+        other = io.StringIO()
+        with mock.patch.object(sys, "stderr", None), mock.patch.object(sys, "stdout", other):
+            textio.complain("nor does it turn to the other stream")
+        self.assertEqual(other.getvalue(), "")
+        heard = io.StringIO()
+        with mock.patch.object(sys, "stderr", heard):
+            textio.complain("something went wrong")
+        self.assertEqual(heard.getvalue(), "something went wrong\n")
 
 
 if __name__ == "__main__":
