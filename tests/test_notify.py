@@ -19,6 +19,7 @@ import bets  # noqa: E402
 import guard  # noqa: E402
 import install  # noqa: E402
 import notify  # noqa: E402
+os.environ.pop("MATHEMATICIAN_ROLE", None)      # these tests sign as the human does: outside any session
 
 SECRET = "ALERT-2030-01-01-the-secret-lemma-is-false.md"
 
@@ -402,6 +403,15 @@ class SweepTest(Base):
         bet = self.harness / "board" / "bets" / "b1"
         bet.mkdir()
         (bet / "card.md").write_text("# Bet b1: round widgets\n\nStatus: proposed\nKind: main\n\nSessions: 5\n")
+        done = self.harness / "board" / "inbox" / "done"
+
+        def report(day):
+            (done / f"obstruction-{day}-b1.md").write_text(
+                f"Card: {bets.digest((bet / 'card.md').read_text())}\n\nNONE FOUND\n")
+
+        # nobody is asked to sign a card before the obstruction report on it has been handled
+        self.assertEqual(notify.sweep(self.harness, now=500.0)["open"], 0)
+        report("2030-01-01")
         first = notify.sweep(self.harness, now=1000.0)
         self.assertEqual((first["open"], first["new"], first["sent"]), (1, 1, True))
         self.assertIn("1 bet to sign off", self.sink.read_text())
@@ -410,11 +420,18 @@ class SweepTest(Base):
         self.assertEqual(notify.sweep(self.harness, now=2000.0)["open"], 0)
         with open(bet / "card.md", "a") as handle:
             handle.write("\n## Budget\n\nmore, please\n")
+        self.assertEqual(notify.sweep(self.harness, now=2500.0)["open"], 0)    # the changed card has no report yet
+        report("2030-01-02")
         again = notify.sweep(self.harness, now=3000.0)
         self.assertEqual((again["open"], again["new"]), (1, 1))
         self.assertIn("changed since you signed it", self.log()[-1]["message"])
+        # written over as a small bet it is still the card you signed, changed: it stays closed and you are told
         (bet / "card.md").write_text((bet / "card.md").read_text().replace("Kind: main", "Kind: small"))
-        self.assertEqual(notify.sweep(self.harness, now=4000.0)["open"], 0)
+        self.assertEqual(notify.sweep(self.harness, now=4000.0)["open"], 1)
+        self.assertEqual([line for _, _, line in notify.waiting(self.harness)],
+                         ["bet b1 (round widgets): changed since you signed it"])
+        bets.sign(self.harness, "b1", "A Human")
+        self.assertEqual(notify.sweep(self.harness, now=5000.0)["open"], 0)
 
     def test_close_moves_the_request_and_keeps_the_note(self):
         self.use_file()

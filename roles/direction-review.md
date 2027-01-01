@@ -73,19 +73,36 @@ succeeds completely, how much closer is the problem to solved?**
   Write the card so it fits on one screen and set its status to
   `proposed`. The status page and the notification script tell the human;
   you do not need to. Until the human signs, the bet is closed for work
-  and the lead keeps to small bets.
+  and the lead keeps to small bets. `bets.py sign` refuses in a session
+  the runner started, and the runner stops when the record of sign-offs
+  changes while a session runs.
+- **The order for a main bet is: card, obstruction report, sign-off,
+  active.** You write the card as `proposed`. The obstruction finder is
+  then due, and writes its report on the card as it reads at that moment.
+  You handle the report: move it to `board/inbox/done/` if the card can
+  stand as it is. Only then is the human asked to sign. When they have,
+  you are due again to set the status to `active`. A main bet is open for
+  work only with all of these: the status, the sign-off, and a finished
+  report on the card as it reads now that you have handled.
+- **A report covers one version of the card.** If a report makes you
+  change the card, make every change in one go, and only then move the
+  report to `done/`: it no longer covers the card, and the finder is
+  asked again for the new one. Keep that order. A report moved to `done/`
+  while the card still reads as it did tells the human that the bet is
+  ready to sign. The status line and the history are not part of what a
+  report or a sign-off covers. A report that is marked `INCOMPLETE` is
+  the finder's to finish: leave it where it is.
 - **Changing a signed card ends the sign-off.** You may change its status
   line and add to its history. Any other change, including more budget or
   a looser giving-up rule, closes the bet until the human signs it again.
   Say in the history what you changed and why. Never do it because the
-  lead asked for more time.
+  lead asked for more time. Writing "small" on a card that was signed as
+  a main bet does not open it either: a small bet is a new card under a
+  new id.
 - **A small bet is small by rule.** It needs no sign-off, and it may use at
   most the number of sessions set in `board/gates.json`. A direction that
   needs more is a main bet. A card whose closing argument says "unknown"
   is a small bet.
-- **Before proposing a main bet, read its obstruction report.** The status
-  page lists the obstruction finder as due for every proposed main bet
-  that has none.
 - **Closed bets go to `board/retired/`** with the reason, what was tried,
   and what would have to change to take them up again.
 - **Keep some sessions for long shots.** `DIRECTION.md` says how many of

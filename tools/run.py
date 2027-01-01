@@ -131,8 +131,10 @@ line, main bets come first. The bet's card chooses the lead's profile.
 
 What happens when a run goes badly.
 - A run that leaves its role still due and makes no commit got nowhere.
-  The role waits "retry_minutes", then twice that, and after "strikes" such
-  runs in a row it is held back for a day and the human is told.
+  So did one that made commits and left every reason the role was started
+  for standing, word for word. The role waits "retry_minutes", then twice
+  that, and after "strikes" such runs in a row it is held back for a day
+  and the human is told.
 - When the end of the output matches "limit", the launcher waits
   "limit_wait_minutes", doubling each time up to eight times that. A role
   that has a profile called "fallback" in board/models.json runs with that
@@ -144,6 +146,19 @@ What happens when a run goes badly.
   whose files or commits could not be checked, in part or at all, and so
   does a run that could not be written to the record of runs. This holds
   for a run started by hand too.
+- So does a session during which the record of sign-offs and limits
+  (board/gates.json) changed, and one that changed a path the project
+  reserves (board/reserved.json): each is something only the human may
+  do, and the next role would otherwise be started on the strength of it.
+  If you signed a bet off yourself while a session ran, run "resume".
+- Nothing is started, by a pass or by hand, while board/guard.json cannot
+  be used, or while a disk it marks "must_be_mount" is not mounted: what a
+  session wrote there would land on another disk. Nor while the working
+  tree is on no branch, or, when "push" names a branch, on another one.
+- A lead session that made commits and left no entry in its bet's log gets
+  one from the runner, so that the session counts against the bet's budget
+  and waits for a drift check. The entry is added to the file and not
+  committed: the next commit of that log takes it along.
 - No session is started when how the files stand cannot be recorded
   first: nothing could say afterwards what it changed. The role waits as
   after a run that got nowhere.
@@ -177,9 +192,10 @@ tools with the checkout before every pass and stops if they differ. That
 is the arrangement in which a role cannot change the program that runs it
 without being noticed.
 
-The runner never signs a bet, never closes a request and never pushes or
-pulls. It writes only its own records under board/metrics/, which are not
-in git (see runrecord.py).
+The runner never signs a bet, never closes a request and never fetches,
+pulls or merges; it pushes only where "push" says. Beside its own records
+under board/metrics/, which are not in git (see runrecord.py), it writes
+the status page and the log entry named above.
 
 Standard library only.
 """
@@ -204,6 +220,7 @@ sys.path.insert(0, str(HERE))
 import textio  # noqa: E402
 import board  # noqa: E402
 import backup  # noqa: E402
+import bets  # noqa: E402
 import check_writes  # noqa: E402
 import guard  # noqa: E402
 import install  # noqa: E402
@@ -232,9 +249,10 @@ LAST = ("lead",)
 FALLBACK = "fallback"
 # what a session must not change: the prompts, the tools and the settings the human made
 OWN = ("roles", "tools", "SOURCE.json", "board/models.json", "board/runner.json", "board/notify.json",
-       "board/guard.json")
+       "board/guard.json", check_writes.RESERVED)
 SIGNOFFS = "board/gates.json"
 MACHINE = ("disk", "memory", "memory stall", "load", "log")    # guard alerts that mean: start nothing more
+NO_GUARD = "the guard could not be run"     # stands in for an alert: what the machine is like is then not known
 SET_BY_RUNNER = ("MATHEMATICIAN_ROLE", "MATHEMATICIAN_HARNESS")    # in the environment of every session
 GRACE_SECONDS = 20          # between asking a session to end and ending it
 PAGE_WAIT = 30              # how long the commit of the page waits for another writer of the page to finish
@@ -1046,6 +1064,10 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
         state.update(pending={"ts": started, "role": role, "by": by, "push_mark": approved["push"]})
 
     approved = {}
+    # asked again with the lock held, and before a file or a directory is made: a volume that is not
+    # mounted would take the prompt and the output on the disk underneath it
+    for line in machine_problems(harness):
+        raise check_writes.CannotCheck(line)
     runrecord.change_state(harness, mark)
     folder = logs_dir(harness, settings)
     folder.mkdir(parents=True, exist_ok=True)
@@ -1069,6 +1091,10 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
     if head_before is None:
         raise check_writes.CannotCheck("the project's repository has no commit, so there is nothing to hold "
                                        "the session's commits against")
+    wrong_branch = branch_problem(branch_before, settings)
+    if wrong_branch:
+        raise check_writes.CannotCheck(wrong_branch)
+    logged_before = entries_logged(harness, chosen.get("bet")) if role == "lead" else None
     prompt = prompt_for(harness, top, role, chosen["reasons"], entry, profile, minutes, by, chosen.get("bet"))
     prompt_path.write_text(prompt, encoding="utf-8")
     holding = {"pid": os.getpid(), "since": started, "role": role, "log": str(log_path), "boot": boot_id()}
@@ -1113,11 +1139,12 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
     def examine():
         outside, found_notes, unchecked = 0, [], []
         lines = []
+        tally = {}                      # what the two checks held against the paths the project reserves
         try:
             if not record_path.exists() or record_path.read_bytes() != begun:
                 record_path.write_bytes(begun)          # the role made the record again; the runner's own counts
                 found_notes.append("the session made the record of the start again; the runner's own was used")
-            check_writes.check_tree(git, role, harness, prefix, lines.append)
+            check_writes.check_tree(git, role, harness, prefix, lines.append, tally=tally)
         except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
             found_notes.append(f"the files could not be checked after the session: {exc}")
             outside += 1
@@ -1142,7 +1169,8 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
             elif head_after != head_before:
                 named = commits_since(git, head_before)
                 lines = []
-                outside += check_writes.check_history(git, head_before, prefix, lines.append)
+                outside += check_writes.check_history(git, head_before, prefix, lines.append, tally=tally,
+                                                      session_role=role)
                 found_notes += [line for line in lines if not line.startswith(("history since", "note:"))][:10]
         except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
             found_notes.append(f"the commits could not be checked after the session: {exc}")
@@ -1157,7 +1185,8 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
         if signoffs:
             found_notes.append("the record of sign-offs (board/gates.json) changed during this session")
         return {"outside": outside, "notes": found_notes, "head_after": head_after, "named": named,
-                "touched": touched, "signoffs": signoffs, "unchecked": unchecked}
+                "touched": touched, "signoffs": signoffs, "unchecked": unchecked,
+                "reserved": tally.get("reserved", 0)}
 
     # Not knowing is not the same as nothing having changed. A check that could not be finished, in part
     # or at all, stops the runner until someone has looked: the next session would begin on files of
@@ -1167,7 +1196,7 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
     except Exception as exc:
         seen = {"outside": 1, "notes": [f"what the session changed could not be checked: {exc}"],
                 "head_after": None, "named": {}, "touched": ["(could not be checked)"], "signoffs": False,
-                "unchecked": ["anything it did"]}
+                "unchecked": ["anything it did"], "reserved": 0}
     notes += seen["notes"]
     try:
         lost = runrecord.runs_lost(harness, runs_before)
@@ -1212,6 +1241,17 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
         usage, tokens = reported_usage(log_path, launcher)
     except Exception as exc:
         notes.append(f"what the tool reported about its use could not be read: {exc}")
+    logged_for_it = False
+    if role == "lead" and chosen.get("bet") and seen["head_after"] not in (None, head_before):
+        try:
+            logged_for_it = log_for_the_lead(harness, chosen["bet"], logged_before, started, outcome, ran,
+                                             sum(seen["named"].values()), head_before, seen["head_after"])
+        except Exception as exc:
+            notes.append(f"the session left no entry in the log of bet {chosen['bet']}, and the runner could "
+                         f"not add one: {exc}")
+        if logged_for_it:
+            notes.append(f"the session made commits and left no entry in the log of bet {chosen['bet']}; the "
+                         f"runner added one, so that the session counts against the bet's budget")
     record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)), "start": started,
               "end": started + ran * 60, "minutes": round(ran, 2), "allowed_minutes": round(minutes, 2),
               "role": role, "by": by, "bet": chosen.get("bet") or "",
@@ -1221,7 +1261,8 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
               "head_after": seen["head_after"], "commits": sum(seen["named"].values()),
               "commit_roles": dict(sorted(seen["named"].items())[:MOST_LISTED]), "outside": seen["outside"],
               "own_files_changed": listed(seen["touched"]),
-              "signoffs_changed": seen["signoffs"], "notes": [board.one_line(note)[:300] for note in notes],
+              "signoffs_changed": seen["signoffs"], "reserved": seen["reserved"],
+              "logged_by_runner": logged_for_it, "notes": [board.one_line(note)[:300] for note in notes],
               "usage": usage, "tokens": tokens, "log": str(log_path)}
     try:
         runrecord.append(harness, record)
@@ -1277,12 +1318,16 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
     state cannot be written; the mark that a run is unfinished then stays,
     and the next pass starts nothing."""
     role, launcher = record["role"], record["launcher"]
-    still_due = False
+    still_due = same = False
     if by == "runner":
         data = status.gather(harness, now=now)
-        still_due = any(name == role for name, _ in status.queue(data))
+        due_for = [board.one_line(reason)[:200] for name, reason in status.queue(data) if name == role]
+        still_due = bool(due_for)
+        # every reason it was started for stands as it did, word for word: whatever the session committed,
+        # the role is where it was, and starting it again at once would be the same run again
+        same = bool(record.get("reasons")) and all(reason in due_for for reason in record["reasons"])
     moved = record["head_after"] != record["head_before"]
-    progress = moved or (record["outcome"] == "ok" and not still_due)
+    progress = (moved and not same) or (record["outcome"] == "ok" and not still_due)
     told = []
     stops = []
     if record["own_files_changed"]:
@@ -1299,6 +1344,17 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
         stops.append(f"where pushes go was changed while {role} was running (the run that began {record['ts']}): "
                      f"the \"push\" setting in board/runner.json, or the address of the remote. Nothing is pushed "
                      f"until you have looked at both")
+    if record.get("signoffs_changed"):
+        stops.append(f"the record of sign-offs and limits (board/gates.json) changed while {role} was running (the "
+                     f"run that began {record['ts']}). If you signed a bet off or changed a limit yourself in that "
+                     f"time, nothing is wrong. If you did not, a session did what only you may do: look at that "
+                     f"file and at the bets on the status page before any role is started on the strength of it")
+    if record.get("reserved"):
+        stops.append(f"{record['reserved']} path{'s' if record['reserved'] != 1 else ''} that the project "
+                     f"reserves ({check_writes.RESERVED}) changed while {role} was running (the run that began "
+                     f"{record['ts']}). The status page lists them. If you changed them yourself in that time, "
+                     f"nothing is wrong. If you did not, the session wrote what it may not: put that right "
+                     f"before the work goes on")
     if record.get("runs_lost"):
         stops.append(f"while {role} was running (the run that began {record['ts']}) the record of runs "
                      f"{record['runs_lost']}, so the day's allowance no longer counts the runs before it. Look at "
@@ -1341,8 +1397,8 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
         strikes = (int(mine["strikes"]) if number(mine.get("strikes")) else 0) + 1
         mine["strikes"] = strikes
         if strikes >= settings["strikes"]:
-            mine["held"] = (f"{strikes} runs in a row left it still due and made no commit "
-                            f"(the last ended: {record['outcome']})")
+            mine["held"] = (f"{strikes} runs in a row left it still due and made no commit, or none that "
+                            f"changed why it is due (the last ended: {record['outcome']})")
             mine["hold_until"] = now + HELD_HOURS * 3600
             mine["strikes"] = settings["strikes"] - 1      # one more such run holds it again
         else:
@@ -1357,10 +1413,6 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
             f"The session of {role} that began {record['ts']} left {record['outside']} "
             f"thing{'s' if record['outside'] != 1 else ''} for you to look at. The status page lists them.",
             f"runner:lane:{role}:{record['ts']}")
-    if record["signoffs_changed"]:
-        say(harness, "a sign-off changed during a session",
-            f"The record of sign-offs changed while {role} was running. If that was not you, look at the bets "
-            f"on the status page.", f"runner:signoff:{record['ts']}", priority=4)
     for what, until in told:
         if what == "limit":
             # a launcher's name is text of the project: it is sent only if the human asked for detail
@@ -1477,6 +1529,7 @@ def housekeeping(harness, settings, out, now=None):
             out(f"run: the guard's alerts could not be sent: {exc}")
     except (SystemExit, ValueError, OSError) as exc:
         out(f"run: the guard could not be run: {exc}")
+        alert = NO_GUARD                # not "no alert": nothing has said that the machine is well
     push_work(harness, settings, out, now)
     try:
         notify.sweep(harness, now=now)
@@ -1552,6 +1605,92 @@ def open_to_git(top, paths):
     return found
 
 
+def machine_problems(harness):
+    """What about this machine keeps every session from being started, by a
+    pass or by hand, as lines: guard settings that cannot be used, and a
+    disk that they say must be a mounted volume and is not. No role can
+    put either right, the resource manager included."""
+    config = Path(harness) / "board" / "guard.json"
+    try:
+        cfg = guard.load_config(config if config.exists() else None)
+    except (SystemExit, ValueError, OSError) as exc:
+        return [f"board/guard.json cannot be used ({board.one_line(str(exc))[:200]}), so nothing says how the "
+                f"machine stands"]
+    missing = guard.not_mounted(cfg)
+    if missing:
+        return ["nothing is mounted at " + ", ".join(missing[:5]) + ", which board/guard.json says must be a "
+                "mounted volume: what a session wrote there would land on the disk underneath. Attach the volume"]
+    return []
+
+
+def reserved_notes(harness):
+    """A line for a person if the list of reserved paths on disk is not
+    the committed one: the committed one is what sessions are held
+    against, so a list that was written and never committed reserves
+    nothing."""
+    try:
+        inside, top, prefix = check_writes.locate(str(harness))
+        on_disk = (inside / check_writes.RESERVED).read_bytes()
+        shown = check_writes.Git(top).raw("show", f"HEAD:{prefix}{check_writes.RESERVED}")
+    except FileNotFoundError:
+        return []
+    except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
+        return [f"{check_writes.RESERVED} could not be compared with the last commit"]
+    if shown.returncode != 0:
+        return [f"{check_writes.RESERVED} is not committed, so it reserves nothing yet: commit it"]
+    if shown.stdout != on_disk:
+        return [f"{check_writes.RESERVED} on disk is not what the last commit holds; sessions are held against "
+                f"the committed list until this one is committed"]
+    return []
+
+
+def branch_problem(on, settings):
+    """Why no session may be started on the branch the working tree is on
+    (`on`, as branch() gives it), or None."""
+    if on is None or not on.startswith("refs/heads/"):      # a reference of another kind is no branch either
+        return ("the working tree is on no branch, so what a session commits would belong to none. Check out "
+                "the branch the work goes on")
+    wanted = backup.named(settings.get("push"), "branch") if isinstance(settings, dict) else ""
+    if wanted and on != f"refs/heads/{wanted}":
+        # the branch it is on is not named: a session can give a branch any name
+        return (f"the working tree is on another branch than the one that \"push\" names in board/runner.json "
+                f"({wanted}): a session would commit where nothing is pushed. Check that branch out, in a "
+                f"checkout that stays on it")
+    return None
+
+
+def entries_logged(harness, bet):
+    """How many sessions the log of a bet holds, or None if it cannot be read."""
+    if not bet:
+        return None
+    text, problem = bets.read_text(Path(harness) / "board" / "bets" / bet / "log.md")
+    return None if problem else len(bets.SESSION.findall(text))
+
+
+def log_for_the_lead(harness, bet, before, started, outcome, minutes, commits, head_before, head_after):
+    """Add an entry to the log of `bet` for a lead session that made
+    commits and left none. Returns whether one was added. The budget of a
+    bet and its drift checks count entries of that log, so a session that
+    is not in it could be spent again and again."""
+    now = entries_logged(harness, bet)
+    if before is None or now is None or now > before:
+        return False                    # the lead logged it, or the log cannot be read and the bet is closed anyway
+    path = Path(harness) / "board" / "bets" / bet / "log.md"
+    entry = (f"## {time.strftime('%Y-%m-%d', time.gmtime(started))} session not logged by the lead\n\n"
+             f"Added by the runner. The lead session that began {runrecord.stamp(started)} ended ({outcome}) "
+             f"after {minutes:.0f} minutes and made {commits} commit{'s' if commits != 1 else ''} "
+             f"({head_before[:12]}..{head_after[:12]}) without an entry here. It counts as a session of this "
+             f"bet and waits for a drift check like any other. What it did is in those commits.\n")
+    with open(path, "rb+") as handle:
+        handle.seek(0, os.SEEK_END)
+        ends_well = handle.tell() == 0
+        if not ends_well:
+            handle.seek(-1, os.SEEK_END)
+            ends_well = handle.read(1) == b"\n"
+        handle.write((b"\n" if ends_well else b"\n\n") + entry.encode("utf-8"))
+    return True
+
+
 def project_problems(harness, top, settings):
     """What about the project's repository keeps the runner from starting a
     session, as lines."""
@@ -1560,6 +1699,14 @@ def project_problems(harness, top, settings):
         # what a session commits is held against the commit it began at
         return ["the project's repository has no commit yet, so there is nothing to hold a session's commits "
                 "against. Make the first commit"]
+    wrong = branch_problem(branch(git), settings)
+    if wrong:
+        return [wrong]
+    try:                                # a list that cannot be read is not a list that reserves nothing
+        check_writes.reserved_at(git, check_writes.locate(str(harness))[2], "HEAD")
+    except check_writes.CannotCheck as exc:
+        return [f"{board.one_line(str(exc))[:300]}. No session can be held against a list that cannot be read: "
+                f"put {check_writes.RESERVED} right and commit it"]
     # What the runner keeps on this machine must not be taken for work: a role that commits everything in
     # sight would put prompts, output and the day's counts in the history, and a push would send them on.
     # Both files of a session are asked about: a rule for *.log says nothing of what the session was told.
@@ -1589,6 +1736,8 @@ def ready(harness, out, keep=True):
         inside, top, _ = check_writes.locate(str(harness))
         if not lines:
             lines = project_problems(inside, top, settings)
+        if not lines:
+            lines = machine_problems(inside)
     except (RunnerError, SystemExit, check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
         lines.append(str(exc))
     for line in lines:
@@ -1819,7 +1968,8 @@ def start(harness, role, profile=None, out=tell):
         for note in record["notes"]:
             out(f"  {note}")
         if (record["own_files_changed"] or record.get("unrecorded") or record.get("unchecked")
-                or record.get("runs_lost") or record.get("push_moved")):
+                or record.get("runs_lost") or record.get("push_moved") or record.get("signoffs_changed")
+                or record.get("reserved")):
             out("run: the runner has stopped because of this run and starts nothing until: run.py resume")
         page_for_the_remote(harness, settings, record, out)
     finally:
@@ -1834,7 +1984,7 @@ def check(harness, out=tell):
     if found is None:
         return 1
     settings, election, roles = found
-    for line in problems(settings, election, roles, harness)[1]:
+    for line in problems(settings, election, roles, harness)[1] + reserved_notes(harness):
         out(f"warning: {line}")
     if not usable_records(harness, out):
         return 1
@@ -2066,6 +2216,11 @@ def main(argv=None):
         return 1
     if args.action == "stop":
         return stop(harness, args.role, args.now)
+    if os.environ.get(SET_BY_RUNNER[0]):
+        # as with a sign-off: it keeps a role from lifting by mistake a stop that waits for the human
+        tell("run: a stop is lifted by the human, and this is a session that the runner started. Nothing was "
+             "changed.")
+        return 1
     return resume(harness, args.role)
 
 

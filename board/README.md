@@ -22,6 +22,7 @@ it and ends by writing to it. Sessions come and go; this is what persists.
 | `STATUS.md` | The status page, rebuilt by `./tools/status.py` | Scripts |
 | `gates.json` | The human's sign-offs and the limits on bets | Human, through `python3 ./tools/bets.py sign` |
 | `guard.json` | Limits for `./tools/guard.py` | Human |
+| `reserved.json` | Paths of the project that some or all roles must not write. It counts once it is committed. Not needed; see `./tools/check_writes.py` | Human |
 | `models.json` | Which model holds each role | Human |
 | `notify.json` | How the human is reached | Human |
 | `runner.json` | Whether the runner starts roles, with which programs, and how much it may spend in a day | Human |

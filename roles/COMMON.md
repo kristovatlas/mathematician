@@ -89,7 +89,14 @@ board and your memory disagree, the board is right.
   close`, `notify.py send`, `notify.py setup`, `models.py set`, `status.py
   checkin`, `install.py`, `backup.py now` and everything `run.py` does. Run one only when
   the human, in this session, tells you to. A session that the runner
-  started has no human in it.
+  started has no human in it: there `bets.py sign` and `run.py resume`
+  refuse.
+- **Some files are the human's alone:** the settings in `board/*.json`,
+  and every path the project reserves in `board/reserved.json`, if the
+  project has that file. Read it at the start of a session. A change to
+  one of those stops the runner until the human has looked. If such a
+  file needs a change, write what should change, and where, in your
+  output or in a note, and leave the file as it is.
 - **Write early.** Create your output file in the first minutes and keep
   adding to it. Begin it with the line `INCOMPLETE: <what is still
   missing>` and take that line out only when the work is done, so that a

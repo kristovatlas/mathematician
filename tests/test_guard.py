@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent.parent / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -105,6 +106,48 @@ class SettingsTest(unittest.TestCase):
         cfg = guard.settings({"disks": [{"path": "x"}], "jobs_dirs": ["jobs"]}, base="/somewhere")
         self.assertEqual(cfg["disks"][0]["path"], "/somewhere/x")
         self.assertEqual(cfg["jobs_dirs"], ["/somewhere/jobs"])
+
+
+class NamesTest(unittest.TestCase):
+    """A check that could not be made is reported under the name its findings carry."""
+
+    def failing(self, which):
+        def boom(cfg):
+            raise TypeError("'>=' not supported between instances of 'float' and 'str'")
+        (function,) = [function for function, name in guard.CHECKS if name == which]
+        with mock.patch.object(guard, function, boom):
+            found = guard.run_checks(config(disks=[], repos=[], jobs_dirs=[]))
+        return [f for f in found if "itself failed" in f["message"]]
+
+    def test_a_disk_check_that_fails_is_a_disk_alert(self):
+        (found,) = self.failing("disk")
+        self.assertEqual((found["level"], found["check"]), ("alert", "disk"))
+
+    def test_every_check_fails_under_the_name_its_findings_carry(self):
+        self.assertEqual(len(guard.CHECKS), 6)
+        for function, name in guard.CHECKS:
+            self.assertTrue(callable(getattr(guard, function)))
+            with self.subTest(check=name):
+                (found,) = self.failing(name)
+                self.assertEqual((found["level"], found["check"]), ("alert", name))
+        # the names are those the checks themselves use
+        cfg = config(disks=[{"path": "."}], repos=[], jobs_dirs=[])
+        self.assertEqual({f["check"] for f in guard.check_disks(cfg)}, {"disk"})
+        self.assertEqual({f["check"] for f in guard.check_repos(cfg)}, {"repo"})
+        self.assertEqual({f["check"] for f in guard.check_jobs(cfg)}, {"jobs"})
+
+    def test_positive_control_a_limit_written_as_text_is_refused_before_any_check_runs(self):
+        for wrong in ({"disk_critical": {"used_pct": "98"}}, {"disk_critical": {"free_gib": None}},
+                      {"disk_critical": {"used_pct": True}}, {"disks": [{"path": ".", "must_be_mount": "yes"}]}):
+            with self.subTest(wrong=wrong), self.assertRaises(SystemExit):
+                guard.settings(wrong)
+        self.assertEqual(guard.settings({"disk_critical": {"used_pct": 97.5}})["disk_critical"],
+                         {"used_pct": 97.5, "free_gib": 1})
+
+    def test_a_volume_that_must_be_mounted_and_is_not_is_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(disks=[{"path": tmp, "must_be_mount": True}, {"path": tmp}, {"path": "/", "must_be_mount": True}])
+            self.assertEqual(guard.not_mounted(cfg), [str(Path(tmp).resolve())])
 
 
 class MemoryTest(unittest.TestCase):
@@ -460,7 +503,7 @@ class MainTest(unittest.TestCase):
             found = guard.run_checks(config(disks=[]))
         finally:
             guard.check_load = original
-        self.assertIn("alert", levels(found))
+        self.assertEqual(levels(found, "load"), ["alert"])
 
 
 if __name__ == "__main__":

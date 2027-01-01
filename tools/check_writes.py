@@ -61,6 +61,29 @@ table on one branch does nothing for commits made on another before the
 two were merged. The table on disk is used only when the harness has never
 been committed, and then every file of it counts as changed.
 
+Paths the project keeps for itself. board/reserved.json, which only the
+human changes, may name paths of the project and say which roles may write
+each one:
+
+    {"paths": {"JOURNAL.md": [], "docs/plan.md": [], "results/registry.tsv": ["lead"]}}
+
+A path is written from the top of the repository, with "*" and "**" as in
+a lane. A pattern names files: for everything under a directory write
+"dir/**", since "dir" or "dir/" alone matches nothing in it. An empty list
+keeps the path from every role. The policy only narrows: it gives no role
+a file its lane does not. It holds for the files on disk, for what is
+staged and for every commit, and the policy that counts is the one that
+was committed before the change: the last commit for the files on disk, a
+commit's first parent for a commit. So the file reserves nothing until it
+is committed. The file itself is kept from every role whatever it lists:
+a commit under a role's name that changes it is reported like a change to
+a reserved path. A commit that names no role and changes such a path is
+listed. The file is not needed; without it nothing is reserved.
+
+The runner passes the role whose session it was (session_role): the
+commits of that session are then held against that role for the reserved
+paths, whichever role their messages name.
+
 This check detects mistakes; it does not confine. A role that can run
 commands can get round a check that runs from files it can write. For a
 result that does not rest on the installed copy, run this script and
@@ -115,6 +138,7 @@ WRITTEN_WHOLE = (       # each is written beside itself first, as NAME.<process 
 )
 LOCAL = re.compile(r"board/metrics/(session-[A-Za-z0-9_-]+\.json|" + "|".join(LOCKS)
                    + r"|(" + "|".join(WRITTEN_WHOLE) + r")\.\d+\.tmp)\Z")
+RESERVED = "board/reserved.json"            # paths the project keeps from some or all roles; the human's file
 LINK = "a link, and a role writes ordinary files"
 UNREADABLE = "it cannot be read, so it cannot be checked"
 
@@ -517,21 +541,76 @@ def table_at(git, prefix, revision):
     return table
 
 
+def reserved_from(raw, where):
+    """The policy written in `raw`, the bytes of a reserved.json, as
+    [(pattern as written, regex, the roles that may write)]. Raises
+    CannotCheck for a file that cannot be used: a policy that cannot be
+    read is not a policy that reserves nothing."""
+    try:
+        given = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise CannotCheck(f"{RESERVED} {where} cannot be read: {exc}")
+    paths = given.get("paths") if isinstance(given, dict) else None
+    if not isinstance(paths, dict) or set(given) - {"paths"}:
+        raise CannotCheck(f"{RESERVED} {where} must hold one object, \"paths\", and nothing else")
+    policy = []
+    for pattern, roles in paths.items():
+        if not pattern or not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+            raise CannotCheck(f"{RESERVED} {where}: each path needs the list of roles that may write it, which "
+                              f"may be empty")
+        policy.append((pattern, pattern_regex(pattern), tuple(roles)))
+    return policy
+
+
+def reserved_at(git, prefix, revision):
+    """The policy as committed at `revision`; nothing if that commit has none."""
+    if revision is None or not git.lines("ls-tree", "-z", revision, "--", prefix + RESERVED):
+        return []
+    shown = git.raw("show", f"{revision}:{prefix}{RESERVED}")
+    if shown.returncode != 0:
+        raise CannotCheck(f"git could not show {RESERVED} as committed at {revision[:12]}")
+    return reserved_from(shown.stdout, f"in commit {revision[:12]}")
+
+
+def kept_from(path, role, policy, own=None):
+    """Why the project's policy keeps `path` from `role`, or None. A role
+    of None is a writer that named no role: every reserved path is kept
+    from it. `own` is the path of the policy's own file, which is kept
+    from every writer whatever the policy says: a list that a session
+    could shorten in one commit and use in the next would reserve nothing."""
+    if own is not None and path == own:
+        return f"the list of reserved paths ({RESERVED}) is the human's: no role may write it"
+    for pattern, regex, roles in policy:
+        if regex.match(path) and role not in roles:
+            who = "only " + " and ".join(roles) + " may write it" if roles else "no role may write it"
+            return f"the project reserves this path ({RESERVED}, \"{show(pattern)}\"): {who}"
+    return None
+
+
 def session_record(harness, role):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", role):
         raise CannotCheck(f"'{show(role)}' cannot be used as the name of a role")
     return harness / "board" / "metrics" / f"session-{role}.json"
 
 
-def check_tree(git, role, harness, prefix, out, begin=False):
+def check_tree(git, role, harness, prefix, out, begin=False, tally=None):
+    """`tally`, if given, is a dict: under "reserved" it counts the changes
+    this check held against the project's reserved paths."""
     head = "HEAD" if commit_at(git) else None
     permissions = table_at(git, prefix, "HEAD") if head else None
+    policy = reserved_at(git, prefix, "HEAD") if head else []
     if permissions is None:
         try:
             permissions = json.loads((harness / "roles" / "permissions.json").read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise CannotCheck(f"roles/permissions.json cannot be read: {exc}")
         out("note: the harness has never been committed, so its own files all count as changed")
+        try:                            # nothing is committed: the policy on disk is all there is
+            policy = reserved_from((harness / RESERVED).read_bytes(), "on disk")
+        except FileNotFoundError:
+            policy = []
+        except OSError as exc:
+            raise CannotCheck(f"{RESERVED} cannot be read: {exc}")
     if not isinstance(permissions, dict) or not isinstance(permissions.get(role), dict):
         known = ", ".join(sorted(permissions)) if isinstance(permissions, dict) else "none"
         raise CannotCheck(f"unknown role '{role}'; known: {known}")
@@ -576,6 +655,9 @@ def check_tree(git, role, harness, prefix, out, begin=False):
         reason = judge(path, permissions[role], prefix, existed, versions, role, reserved)
         if path in refused and not (inner is not None and machine_local(inner)):
             reason = refused[path]
+        kept = (None if inner is not None and machine_local(inner)
+                else kept_from(path, role, policy, prefix + RESERVED))
+        reason = kept or reason
         was = earlier.get(path) if earlier is not None else None
         if was is not None and was == stands.get(path):
             before += 1
@@ -583,6 +665,8 @@ def check_tree(git, role, harness, prefix, out, begin=False):
                 out(f"not this session's: {show(path)}: it already stood like this when the session began. "
                     f"Leave it as it is.")
             continue
+        if kept and tally is not None:
+            tally["reserved"] = tally.get("reserved", 0) + 1
         if reason:
             bad += 1
             out(f"outside the lane of '{role}': {show(path)}: {reason}"
@@ -661,7 +745,8 @@ def harness_paths(paths, prefix):
     return [p for p in paths if inner_path(p, prefix) is not None and not machine_local(inner_path(p, prefix))]
 
 
-def check_history(git, since, prefix, out):
+def check_history(git, since, prefix, out, tally=None, session_role=None):
+    """`tally` as for check_tree."""
     start = git("rev-parse", "--verify", f"{since}^{{commit}}").strip()
     if git.raw("merge-base", "--is-ancestor", start, "HEAD").returncode != 0:
         raise CannotCheck(f"{since} is not an earlier point of the current history")
@@ -678,7 +763,15 @@ def check_history(git, since, prefix, out):
         raise CannotCheck("no commit since then holds roles/permissions.json: the harness has not been committed")
     table_path = prefix + "roles/permissions.json"
     in_force = {}                       # commit -> the table in force for the commits that descend from it
-    bad = unnamed = merges = 0
+    policies = {}                       # commit -> the reserved paths as committed there
+    bad = unnamed = merges = kept_back = 0
+
+    def policy_before(parents):
+        """The reserved paths in force for a commit: those its first parent holds."""
+        first = parents[0] if parents else None
+        if first not in policies:
+            policies[first] = reserved_at(git, prefix, first)
+        return policies[first]
     for commit in commits:              # parents come before their children
         message = git("log", "-1", "--format=%B", commit)
         subject = show(message.strip().split("\n")[0][:70])
@@ -703,6 +796,7 @@ def check_history(git, since, prefix, out):
                 out(f"note: commit {commit[:12]} names no role and changes the lanes; it is taken to be "
                     f"the human's, and the commits that follow it are held against it")
         touched = harness_paths(paths, prefix)
+        policy = policy_before(parents)
         if not isinstance(permissions.get(role), dict):
             if role is not None:
                 bad += 1
@@ -711,6 +805,17 @@ def check_history(git, since, prefix, out):
                 unnamed += 1
                 out(f"commit {commit[:12]} names no role and changes {len(touched)} harness "
                     f"path{'s' if len(touched) != 1 else ''}: {subject}")
+            # whoever made it: a reserved path was changed by a commit that names no role the policy allows
+            mine = [path for path in paths if kept_from(path, session_role, policy, prefix + RESERVED)
+                    and not (inner_path(path, prefix) is not None and machine_local(inner_path(path, prefix)))]
+            if mine:
+                kept_back += len(mine)
+                if tally is not None:
+                    tally["reserved"] = tally.get("reserved", 0) + len(mine)
+                out(f"commit {commit[:12]} {'names no role' if role is None else 'names no role that exists'} "
+                    f"and changes {len(mine)} path{'s' if len(mine) != 1 else ''} the project reserves "
+                    f"({RESERVED}): " + ", ".join(show(path) for path in mine[:5])
+                    + (" and more" if len(mine) > 5 else ""))
             continue
         existed = tree_lookup(git, parents[0] if parents else None)
         reserved = reserved_lines(permissions)
@@ -734,11 +839,21 @@ def check_history(git, since, prefix, out):
                     reason = LINK
                 if "160000" in changes[path]:
                     reason = "a repository inside the harness: this check cannot see into it"
+            # for the runner, which knows whose session it was: the name in the message opens nothing
+            writer = role if session_role is None else session_role
+            kept = (None if inner is not None and machine_local(inner)
+                    else kept_from(path, writer, policy, prefix + RESERVED))
+            if kept:
+                reason = kept + (f" (the session was that of '{show(writer)}')" if writer != role else "")
+                kept_back += 1
+                if tally is not None:
+                    tally["reserved"] = tally.get("reserved", 0) + 1
             if reason:
                 bad += 1
                 out(f"outside the lane of '{role}' in commit {commit[:12]}: {show(path)}: {reason}")
     out(f"history since {start[:12]}: {len(commits)} commits, {bad} changes outside a lane, "
         f"{unnamed} commits that name no role and touch the harness"
+        + (f", {kept_back} changes to paths the project reserves" if kept_back else "")
         + (f"; {merges} of the commits are merges, held to what they changed themselves" if merges else "")
         + ("" if commits else " (REV is the current commit, so there was nothing to look at)"))
     return bad

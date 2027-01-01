@@ -4,6 +4,7 @@
     bets.py list [--json]                     every bet and whether it is open
     bets.py check BET                         may the lead work on it now?
     bets.py sign BET --by NAME                the human signs the card as it reads now
+    bets.py card BET                          the fingerprint of the card as it reads now
     bets.py mark BET                          what is there to read now (see below)
     bets.py verdict BET ON-TRACK|DRIFT|STOP REASON --seen MARK    the drift check's verdict
     bets.py review BET DECISION --seen MARK   the direction review's decision
@@ -16,6 +17,11 @@ exits 1. A bet is open for work only if all of these hold:
     - a main bet carries the human's sign-off, and the card has not changed
       since then (its first status line may change, and so may its history
       if that is the card's last section)
+    - a main bet has an obstruction report that was written on the card as
+      it reads now, is finished, and has been handled by the direction
+      review (see below)
+    - a card that was ever signed off has not changed since, whatever kind
+      of bet it now says it is
     - a small bet's session budget is within the limit for small bets
     - the session budget is set and not spent, and the end date has not
       passed (dates are counted in UTC)
@@ -28,7 +34,21 @@ exits 1. A bet is open for work only if all of these hold:
 
 A session is one "## " entry in the bet's log.md. The limits and the
 sign-offs are kept in board/gates.json, which no role may write: "sign" is
-for the human, or for a session acting on the human's direct word.
+for the human. It is refused in a session that the runner started, and
+the runner stops when that file changes while a session runs.
+
+The obstruction report on a main bet is a note named
+obstruction-<date>-<bet>.md in board/inbox/, and in board/inbox/done/ once
+the direction review has handled it. A later report on the same bet has a
+number before ".md": obstruction-<date>-<bet>-2.md. It counts for the card
+it was written on: one of its lines reads "Card: " followed by the
+fingerprint that "bets.py card BET" printed when the finder read the card.
+A report that is marked INCOMPLETE in one of its first three lines does
+not count, nor does one without that line, nor one whose fingerprint is of
+another version of the card. So a card that is changed after its report
+needs a new report, as it needs a new sign-off. A main bet that was at
+work before reports named their card is closed in the same way until a
+report that does has been written and handled.
 
 A verdict covers what its author read, and no more. Before reading a bet,
 a checking role runs "mark", which prints the number of sessions logged,
@@ -59,6 +79,7 @@ sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/non
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import board  # noqa: E402
+import runrecord  # noqa: E402
 
 try:
     import fcntl
@@ -73,6 +94,20 @@ EVENT = re.compile(r"^(Drift check|Review) (\S+) at (\S+), (\d{1,9}) sessions? l
 SESSION = re.compile(r"^## [ \t]*(\S.*)$", re.M)
 MARK = re.compile(r"s(\d{1,9})\.c(\d{1,9})\.([0-9a-f]{7,64}|none)\Z")
 FILES = ("card.md", "log.md", "checks.md")
+ROLE_VARIABLE = "MATHEMATICIAN_ROLE"        # set by the runner in the environment of every session it starts
+REPORT_NAME = re.compile(r"obstruction-(?:\d{4}-\d{2}-\d{2}-)?(.+?)(?:\.md)?\Z", re.S)
+REPORT_NUMBER = re.compile(r"-\d{1,4}\Z")    # a later report on the same bet: obstruction-<date>-<bet>-2.md
+DRESSING = "#>*_` \t"                       # what a writer puts round a mark without changing what it says
+CARD_LINE = re.compile(r"^[>*_` \t]*Card:[*_` \t]*([0-9a-f]{12,64})[*_` \t]*\r?$", re.M)
+MARK_LINES = 3                              # the mark of an unfinished report is looked for this far down
+REPORT_BYTES = 2**20
+# how the obstruction report on a main bet stands, and what the bet's reasons say of each but the last
+REPORTS = {"none": "no obstruction report has been written on it",
+           "incomplete": "its obstruction report is marked INCOMPLETE",
+           "other card": "its obstruction report was written on another version of the card, or does not say "
+                         "which (it has no \"Card:\" line with the fingerprint from: bets.py card BET)",
+           "waiting": "its obstruction report waits in the inbox for the direction review",
+           "handled": ""}
 
 
 def read_text(path):
@@ -146,6 +181,78 @@ def digest(card):
     return hashlib.sha256(("\n".join(kept).strip() + "\n").encode("utf-8")).hexdigest()
 
 
+def unfinished(text):
+    """Is a report marked as not finished? The mark is the word INCOMPLETE
+    at the start of one of its first lines, in capitals or not, whatever
+    heading, quote or emphasis is put round it."""
+    seen = 0
+    for line in text.lstrip("\ufeff").splitlines():
+        line = line.strip().lstrip(DRESSING)
+        if not line:
+            continue
+        if line.upper().startswith("INCOMPLETE"):
+            return True
+        seen += 1
+        if seen == MARK_LINES:
+            break
+    return False
+
+
+def reports_on(name, bet, others=()):
+    """Is the file called `name` a report on `bet`? Its name ends with the
+    bet's id, or with the id and a number for a later report on the same
+    bet. A name that is another bet's id in full is that bet's."""
+    match = REPORT_NAME.match(name) if name.startswith("obstruction-") else None
+    if not match:
+        return False
+    about = match.group(1)
+    numbered = REPORT_NUMBER.search(about)
+    return about == bet or bool(numbered and about[:numbered.start()] == bet and about not in others)
+
+
+def obstruction_report(harness, bet, card):
+    """How the obstruction report on a bet stands for the card as it reads
+    now: one of REPORTS. A report counts if it is finished and names this
+    card's fingerprint; with several, the one that has got furthest."""
+    inbox = Path(harness) / "board" / "inbox"
+    wanted, found = digest(card), set()
+    others = set(bet_ids(harness)) - {bet}
+    for folder, where in ((inbox / "done", "handled"), (inbox, "waiting")):
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            if not reports_on(path.name, bet, others) or not path.is_file():
+                continue
+            try:
+                with open(path, "rb") as handle:
+                    text = handle.read(REPORT_BYTES).decode("utf-8", "replace")
+            except OSError:
+                found.add("incomplete")     # it cannot be read, so nothing says it is finished
+                continue
+            if unfinished(text):
+                found.add("incomplete")
+            elif any(wanted.startswith(named) for named in CARD_LINE.findall(text)):
+                found.add(where)
+            else:
+                found.add("other card")
+    return next((name for name in ("handled", "waiting", "incomplete", "other card") if name in found), "none")
+
+
+def awaits_signature(current):
+    """Is the human to be asked to sign this bet as it stands? A main bet
+    only once a finished report on the card as it reads now has been
+    handled: a sign-off given before that would be for a card the report
+    may still change. Any other card only if it was signed once and has
+    changed since, which keeps it closed whatever kind it now names."""
+    if current["signed"] == "yes" or not current["status"].startswith(("proposed", "active")):
+        return False
+    if current["kind"] == "main":
+        return current["report"] == "handled"
+    return current["signed"] == "changed"
+
+
 def bet_ids(harness):
     folder = Path(harness) / "board" / "bets"
     if not folder.is_dir():
@@ -204,11 +311,15 @@ def state(harness, bet, now=None, gates=None):
     if status != "active":
         shown = board.one_line(written)[:60] if written else "not set"
         closed.append(f'the card\'s status is "{shown}", not "active"')
+    report = obstruction_report(harness, bet, card) if kind == "main" else "-"
+    if signed == "changed":
+        # whatever kind the card now names: a signed card that was rewritten as a small bet is not a new bet
+        closed.append("the card was changed after the human signed it off")
     if kind == "main":
         if signed == "no":
             closed.append("the human has not signed this main bet off")
-        elif signed == "changed":
-            closed.append("the card was changed after the human signed it off")
+        if report != "handled":
+            closed.append(REPORTS[report])
     elif kind == "small":
         if budget is not None and budget > gates["small_bet_sessions"]:
             closed.append(f"a small bet may use at most {gates['small_bet_sessions']} sessions and this card "
@@ -240,7 +351,7 @@ def state(harness, bet, now=None, gates=None):
 
     return {"id": bet, "title": title, "status": status or ("(unclear)" if written else "(not set)"),
             "kind": kind or "-",
-            "sessions": len(sessions), "budget": budget, "until": until, "signed": signed,
+            "sessions": len(sessions), "budget": budget, "until": until, "signed": signed, "report": report,
             "signed_by": (record or {}).get("by", "") if signed != "no" else "",
             "last_entry": sessions[-1] if sessions else "-",
             "last_verdict": verdicts[-1] if verdicts else "-", "verdicts": verdicts,
@@ -339,6 +450,12 @@ def append_event(harness, bet, what, text, seen=None, now=None):
 
 
 def sign(harness, bet, by, now=None):
+    if os.environ.get(ROLE_VARIABLE):
+        # no proof of who is typing, and not meant as one: it keeps a role from signing by mistake what it
+        # proposed itself. The runner also stops when the record of sign-offs changes during a session.
+        raise SystemExit(f"a sign-off is the human's, and this is a session the runner started as "
+                         f"'{board.one_line(os.environ[ROLE_VARIABLE])[:40]}'. Nothing was signed. If the bet "
+                         f"is ready, leave it proposed: the human is told that it waits for them.")
     if not board.one_line(by):
         raise SystemExit("--by needs the name of the human who signs")
     card, problem = read_text(Path(harness) / "board" / "bets" / bet / "card.md")
@@ -403,6 +520,7 @@ def main(argv=None):
     review.add_argument("--seen", required=True, metavar="MARK",
                         help="what 'mark' printed before you read the bet")
     sub.add_parser("mark").add_argument("bet")
+    sub.add_parser("card").add_argument("bet")
     sub.add_parser("since").add_argument("bet")
     args = parser.parse_args(argv)
     harness = Path(args.harness).resolve() if args.harness else Path(__file__).resolve().parent.parent
@@ -425,6 +543,14 @@ def main(argv=None):
         print(f"    kind: {current['kind']}; budget: {current['budget']} sessions; "
               f"end date: {current['until'] or 'none'}")
         print(f"    card {record['card']}")
+        try:
+            running = runrecord.read_state(harness)["pending"]
+        except Exception:               # the sign-off stands whatever the runner's records are like
+            running = None
+        if isinstance(running, dict):
+            print(f"A session of {board.one_line(str(running.get('role', '?')))[:40]} is running. The runner stops "
+                  f"when the sign-offs change during a session, because it cannot tell your sign-off from a "
+                  f"role's. Nothing is wrong: when it has stopped, start it again with: run.py resume")
         card = harness / "board" / "bets" / args.bet / "card.md"
         try:
             pending = subprocess.run(["git", "-C", str(harness), "status", "--porcelain", "--", str(card)],
@@ -435,6 +561,8 @@ def main(argv=None):
             print("note: the card on disk has changes that are not committed. You have signed the card on "
                   "disk; if you read it somewhere else, read it here before relying on this.")
         print("A later change to the card, other than its status line and history, ends this sign-off.")
+        if current["kind"] == "main" and current["report"] != "handled":
+            print(f"note: the bet stays closed for work all the same: {REPORTS[current['report']]}.")
         return 0
     if args.action == "verdict":
         if not board.one_line(args.reason):
@@ -451,6 +579,12 @@ def main(argv=None):
         return 0
     if args.action == "mark":
         print(mark(harness, args.bet))
+        return 0
+    if args.action == "card":
+        card, problem = read_text(harness / "board" / "bets" / args.bet / "card.md")
+        if problem or not card.strip():
+            raise SystemExit(f"bet '{args.bet}': its card.md {problem or 'is empty'}")
+        print(digest(card))
         return 0
     found = since(harness, args.bet)
     if not found:

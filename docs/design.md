@@ -79,9 +79,12 @@ require the check to find it.
 2. The direction review writes the card: the claim, the closing argument,
    a budget in sessions and the giving-up rule. Its status is `proposed`.
    For a main bet the obstruction finder then looks for the reason the
-   method would not work.
-3. The human signs a main bet with `bets.py sign`. A small bet needs no
-   sign-off, and may ask for at most five sessions.
+   method would not work, and writes its report on the card as it reads
+   then. The direction review handles the report. If it changes the card,
+   the finder is asked again for the new card.
+3. The human signs a main bet with `bets.py sign`. They are asked only
+   once a finished report on the card as it reads now has been handled.
+   A small bet needs no sign-off, and may ask for at most five sessions.
 4. The direction review sets the status to `active`. From then on
    `bets.py check` answers OPEN, and the lead is due.
 5. The lead works it in short sessions, one log entry each. After at most
@@ -104,6 +107,18 @@ require the check to find it.
 `roles/permissions.json` says, for each role, which files it may change,
 which it may only add, and which may only grow. `check_writes.py` reports
 what falls outside.
+
+A project can also keep paths of its own from some or all roles: a log
+that only the human adds to, a list of priorities, a registry of results.
+It names them in `board/reserved.json`, which only the human changes.
+The check holds the files on disk and every commit against that list as
+it was committed before the change, so a commit that loosens the list and
+uses the looser list at once is held against the stricter one. The list
+itself is kept from every role, so a session cannot loosen it in one
+commit and use it in the next without being stopped for the first. The
+list only narrows what a lane allows. The runner stops when such a path
+changed while one of its sessions ran, and holds that session's commits
+against the role it started, whichever role their messages name.
 
 - `--role NAME` reads every file of the installed harness from disk and
   compares it, byte for byte, with the last commit; it does the same for
@@ -323,6 +338,11 @@ What is checked, and how far to trust it.
 **The lane check**
 
 - It does not look in a stash or on another branch.
+- For a path the project reserves it reports the change afterwards, as
+  for a lane. Keeping a program from writing a file is the host's
+  business. A commit that names no role and changes a reserved path is
+  listed, and stops the runner when it was made during a session; made
+  between sessions it is taken to be the human's.
 - It trusts the role named in a commit message. A role that names another
   role in its commit is held against that role's row, and a role that
   names none passes as the human. The second kind is listed for the human
@@ -360,9 +380,19 @@ What is checked, and how far to trust it.
 
 **The gates on a bet**
 
-- Sessions are counted as entries in the log. A session that writes no
-  entry is not counted against the budget. The drift check is asked to
-  notice; no script does.
+- Sessions are counted as entries in the log. When a lead session that
+  the runner started made commits and wrote no entry, the runner adds
+  one. A session that made no commit and wrote no entry is not counted
+  against the budget: it counts as a run that got nowhere, and after a
+  few of those the role is held back. A lead started outside the runner
+  that writes no entry is not counted; the drift check is asked to
+  notice.
+- An obstruction report says which card it was written on by repeating
+  the card's fingerprint. That is the finder's own word: a finder that
+  copies the fingerprint and does not read the card is not found out by
+  a script. Any role can add a note to the inbox, so the name of a
+  report does not prove who wrote it either. The report is advice to the
+  human, who signs after it.
 - The drift check and the direction review may both add lines to a bet's
   record of checks. The lane check reports a line of one kind added in a
   commit that names the other role. A role that names the other role in
@@ -377,7 +407,17 @@ What is checked, and how far to trust it.
   the last commit, but it cannot know which version the human read.
 - A sign-off records a name. It does not prove who typed the command. The
   status page shows every sign-off so that one the human did not give
-  would be seen.
+  would be seen. Two things narrow this. `bets.py sign` refuses when the
+  runner's variable for a session is set, which keeps a role from signing
+  by mistake and does not stop one that unsets the variable. And the
+  runner stops when `board/gates.json` changes while a session runs,
+  whoever changed it, so that no role is started on the strength of a
+  sign-off or a limit that appeared during a session. A change made by a
+  program outside the runner's sessions, between two of them, is not
+  noticed by either.
+- A card that was signed and then changed is closed whatever kind it now
+  names. A card that was never signed can still be rewritten from main to
+  small: that is a small bet, with the small bet's limit on sessions.
 
 **The runner**
 
@@ -409,6 +449,13 @@ What is checked, and how far to trust it.
   when they end, so the first run found that ended before that hour ends
   the reading. A clock set back by more than an hour during a day can
   therefore leave earlier runs of that day uncounted.
+- The runner asks about the machine twice: the guard in every pass, and
+  the two things that no role can put right (guard settings that cannot
+  be used, a required volume that is not mounted) once more with the
+  project's lock held, before it makes a file for a session. Between that
+  and the session's own writes a volume can still go away.
+- The branch is checked when a session is set up. A session that changes
+  branch while it runs is reported afterwards, not prevented.
 - A lane check that could not be finished stops the runner. No session
   is started when how the files stand could not be recorded first, or
   when git does not name the commit and the branch the session would

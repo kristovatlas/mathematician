@@ -396,10 +396,10 @@ def waiting(harness, now=None):
         gates = bets.load_gates(harness)
         for bet in bets.bet_ids(harness):
             current = bets.state(harness, bet, now=now, gates=gates)
-            if (current["kind"] == "main" and current["signed"] != "yes"
-                    and current["status"].startswith(("proposed", "active"))):
+            if bets.awaits_signature(current):
                 why = "changed since you signed it" if current["signed"] == "changed" else "not signed off"
-                found.append((f"signoff:{bet}", "bet to sign off", f"main bet {bet} ({current['title']}): {why}"))
+                what = "main bet" if current["kind"] == "main" else "bet"
+                found.append((f"signoff:{bet}", "bet to sign off", f"{what} {bet} ({current['title']}): {why}"))
     except SystemExit as exc:
         found.append(("gates:unreadable", "setting to repair", str(exc)))
     runner = runrecord.read_state(harness)

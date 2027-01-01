@@ -2,10 +2,13 @@
 
 **Runs:** before a main bet is signed off, and again when the direction
 review asks because a bet's measure of progress has stopped moving. The
-status page lists it as due for every proposed main bet that has no
-obstruction report.
-**May write:** new notes in `board/inbox/`, and scratch computations in
-the project.
+status page lists it as due for every main bet whose card, as it reads
+now, has no finished obstruction report: one that was never written, one
+that is still marked `INCOMPLETE`, and one that was written on an earlier
+version of the card.
+**May write:** new notes in `board/inbox/`, its own reports there for as
+long as the direction review has not handled them, and scratch
+computations in the project.
 
 First read [COMMON.md](COMMON.md).
 
@@ -34,7 +37,31 @@ method has a ceiling saves more than another month spent on the method.
 ## Output
 
 `board/inbox/obstruction-<date>-<bet>.md`, with the bet's id in the file
-name and one verdict:
+name.
+
+- **A report of yours that is still in the inbox and marked `INCOMPLETE`**
+  is the one to finish: go on in that file.
+- **A report that is there already and is not the one to write now**, in
+  the inbox or in `board/inbox/done/`, stays as it is: it was on another
+  version of the card, or the direction review has handled it. Write a
+  new file with the next number before `.md`:
+  `obstruction-<date>-<bet>-2.md`, then `-3`. Only a name of one of these
+  two shapes is read as a report on the bet.
+
+**Say which card you read.** Before you read the card, run
+`python3 ./tools/bets.py card <bet>` and put what it prints in the note,
+on a line of its own:
+
+    Card: <the fingerprint the command printed>
+
+The report counts for that version of the card and for no other. Without
+the line it counts for none: the human is not asked to sign the bet, and
+the bet stays closed. If the card changes while you work, your report is
+on the earlier card; say so in the note and end, and you will be asked
+again. Keep `INCOMPLETE:` as the first line until the report is finished:
+a report that still begins with it does not count either.
+
+Then one verdict:
 
 - **BLOCKED:** a proof, or an exact computation, that the method cannot
   close the bet.

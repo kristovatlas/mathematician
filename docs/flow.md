@@ -64,7 +64,9 @@ stateDiagram-v2
 waits for you, and one reminder a day while anything still does. What can
 wait: a request a role wrote, a main bet to sign, a machine alert, a
 stopped runner, a setting the runner cannot use, a role held back, a
-backup that fails.
+backup that fails. A main bet waits for your signature only once its
+obstruction report has been handled; until then the status page shows
+the bet as closed and says which step it waits for.
 
 1. Read `board/STATUS.md`. It starts with what needs you.
 2. Act: `bets.py sign`, `notify.py close`, `run.py resume`.
@@ -90,7 +92,9 @@ flowchart TD
     E -->|"no"| X2(["End. No role is started."])
     E -->|"yes"| S{"Settings and<br/>election usable?"}
     S -->|"no"| X3(["Tell you what to repair.<br/>Start nothing."])
-    S -->|"yes"| L{"Is a session<br/>running?"}
+    S -->|"yes"| M{"On the branch that is pushed?<br/>Guard settings usable, and<br/>every required volume mounted?"}
+    M -->|"no"| X3
+    M -->|"yes"| L{"Is a session<br/>running?"}
     L -->|"yes, under another pass"| X4(["End. One session at a time."])
     L -->|"yes, and its runner is gone"| HALT(["Stop the runner<br/>and tell you"])
     L -->|"no"| D{"Can the runner read<br/>its own records?"}
@@ -105,8 +109,8 @@ flowchart TD
     Q -->|"none"| X6(["End. Nothing to start."])
     Q -->|"one"| B["Mark the run as unfinished.<br/>Record how the files stand. Build the prompt."]
     B --> R[["Session: the role's model works<br/>until it ends or its time is up"]]
-    R --> C["Check from outside: the lane, the new commits,<br/>the branch, the harness's own files"]
-    C --> W["Write the run record. Work out waits and holds.<br/>Take the mark away."]
+    R --> C["Check from outside: the lane, the new commits, the branch,<br/>the harness's own files, the sign-offs, the reserved paths"]
+    C --> W["Write the run record. Work out waits and holds.<br/>Take the mark away. Stop the runner if the session<br/>did what only you may do."]
     W --> P["If a remote is named and the session made commits:<br/>commit the status page, and only it"]
     P --> H2["Run the guard, push the work if a remote is named,<br/>tell you what waits, rewrite the status page"]
     H2 --> X7(["End"])
@@ -165,9 +169,12 @@ stateDiagram-v2
 
 **Started.** A small bet needs no sign-off; the direction review sets it
 active, and it may use at most the number of sessions set in
-`board/gates.json`. A main bet takes three steps: the obstruction finder
-writes why the method may not work, you sign the card with `bets.py sign`,
-and the direction review sets it active.
+`board/gates.json`. A main bet takes four steps: the obstruction finder
+writes why the method may not work, on the card as it reads then; the
+direction review handles that report; you sign the card with `bets.py
+sign`; and the direction review sets it active. You are asked to sign
+only after the second step. A card that is changed after its report gets
+a new report first.
 
 **The gates.** An active bet is closed for work while any of these holds.
 The lead runs the check at the start of every session and does no work on
@@ -175,7 +182,8 @@ a closed bet.
 
 | The gate that fails | Who answers it |
 |---|---|
-| A main bet has no sign-off, or its card has changed since you signed | You, with `bets.py sign` |
+| A main bet has no sign-off, or a card has changed since you signed it | You, with `bets.py sign` |
+| A main bet has no finished obstruction report on the card as it reads now, or the report still waits in the inbox | The obstruction finder writes it; the direction review handles it |
 | The session budget is spent, or the end date has passed | The direction review decides. More budget on a signed card needs your sign-off again. |
 | A drift check said STOP, or two of the last five said DRIFT | The direction review, with `bets.py review` |
 | Two sessions are logged without a drift check (the number is set in `board/gates.json`) | The drift check, with `bets.py verdict` |
