@@ -74,15 +74,20 @@ keeps the path from every role. The policy only narrows: it gives no role
 a file its lane does not. It holds for the files on disk, for what is
 staged and for every commit, and the policy that counts is the one that
 was committed before the change: the last commit for the files on disk, a
-commit's first parent for a commit. So the file reserves nothing until it
-is committed. The file itself is kept from every role whatever it lists:
+commit's first parent for a commit. A commit whose first parent is REV or
+older than REV is held against the list as committed at REV, so a line of
+history that began before the list did is not free of it when it is
+merged. So the file reserves nothing until it is committed. The file itself is kept from every role whatever it lists:
 a commit under a role's name that changes it is reported like a change to
 a reserved path. A commit that names no role and changes such a path is
 listed. The file is not needed; without it nothing is reserved.
 
 The runner passes the role whose session it was (session_role): the
 commits of that session are then held against that role for the reserved
-paths, whichever role their messages name.
+paths, whichever role their messages name. So is everything that differs
+between REV, where the session began, and the last commit, however it
+came in: a merge is held to what it changed itself, and could otherwise
+take a reserved path whole from another parent.
 
 This check detects mistakes; it does not confine. A role that can run
 commands can get round a check that runs from files it can write. For a
@@ -762,16 +767,25 @@ def check_history(git, since, prefix, out, tally=None, session_role=None):
     if base is None:
         raise CannotCheck("no commit since then holds roles/permissions.json: the harness has not been committed")
     table_path = prefix + "roles/permissions.json"
+    own_list = prefix + RESERVED
     in_force = {}                       # commit -> the table in force for the commits that descend from it
+    held_at = {}                        # commit -> the commit whose copy of the list is in force after it
     policies = {}                       # commit -> the reserved paths as committed there
+    told = set()                        # reserved paths that a commit below was reported for
     bad = unnamed = merges = kept_back = 0
 
     def policy_before(parents):
-        """The reserved paths in force for a commit: those its first parent holds."""
+        """The reserved paths in force for a commit: those in force after
+        its first parent. A first parent that is REV, or older than REV,
+        or missing, carries the list as committed at REV, as it carries
+        the lanes: a line of history that began before the list did is
+        not free of it. After that the list is whatever the last commit
+        on the way left in the file."""
         first = parents[0] if parents else None
-        if first not in policies:
-            policies[first] = reserved_at(git, prefix, first)
-        return policies[first]
+        at = held_at.get(first, start)
+        if at not in policies:
+            policies[at] = reserved_at(git, prefix, at)
+        return policies[at]
     for commit in commits:              # parents come before their children
         message = git("log", "-1", "--format=%B", commit)
         subject = show(message.strip().split("\n")[0][:70])
@@ -797,6 +811,8 @@ def check_history(git, since, prefix, out, tally=None, session_role=None):
                     f"the human's, and the commits that follow it are held against it")
         touched = harness_paths(paths, prefix)
         policy = policy_before(parents)
+        held_at[commit] = commit if own_list in against_first else held_at.get(parents[0] if parents else None,
+                                                                               start)
         if not isinstance(permissions.get(role), dict):
             if role is not None:
                 bad += 1
@@ -806,10 +822,11 @@ def check_history(git, since, prefix, out, tally=None, session_role=None):
                 out(f"commit {commit[:12]} names no role and changes {len(touched)} harness "
                     f"path{'s' if len(touched) != 1 else ''}: {subject}")
             # whoever made it: a reserved path was changed by a commit that names no role the policy allows
-            mine = [path for path in paths if kept_from(path, session_role, policy, prefix + RESERVED)
+            mine = [path for path in paths if kept_from(path, session_role, policy, own_list)
                     and not (inner_path(path, prefix) is not None and machine_local(inner_path(path, prefix)))]
             if mine:
                 kept_back += len(mine)
+                told.update(mine)
                 if tally is not None:
                     tally["reserved"] = tally.get("reserved", 0) + len(mine)
                 out(f"commit {commit[:12]} {'names no role' if role is None else 'names no role that exists'} "
@@ -842,15 +859,33 @@ def check_history(git, since, prefix, out, tally=None, session_role=None):
             # for the runner, which knows whose session it was: the name in the message opens nothing
             writer = role if session_role is None else session_role
             kept = (None if inner is not None and machine_local(inner)
-                    else kept_from(path, writer, policy, prefix + RESERVED))
+                    else kept_from(path, writer, policy, own_list))
             if kept:
                 reason = kept + (f" (the session was that of '{show(writer)}')" if writer != role else "")
                 kept_back += 1
+                told.add(path)
                 if tally is not None:
                     tally["reserved"] = tally.get("reserved", 0) + 1
             if reason:
                 bad += 1
                 out(f"outside the lane of '{role}' in commit {commit[:12]}: {show(path)}: {reason}")
+    if commits and session_role is not None:
+        # What the session's commits come to, whatever their shape. A merge is held to what it changed
+        # itself, so a reserved path that it took whole from another parent, as no commit since REV made
+        # it, was held by nothing above. The session began at REV: what differs from REV now is its doing.
+        policy = policy_before([start])
+        for path in sorted(set(tree_changes(git, start, "HEAD")) - told):
+            inner = inner_path(path, prefix)
+            kept = (None if inner is not None and machine_local(inner)
+                    else kept_from(path, session_role, policy, own_list))
+            if kept:
+                bad += 1
+                kept_back += 1
+                if tally is not None:
+                    tally["reserved"] = tally.get("reserved", 0) + 1
+                out(f"outside the lane of '{show(session_role)}' between commit {start[:12]} and now: "
+                    f"{show(path)}: {kept}. No commit since then was reported for it: a merge took it from "
+                    f"another line of history, or the list was changed on the way")
     out(f"history since {start[:12]}: {len(commits)} commits, {bad} changes outside a lane, "
         f"{unnamed} commits that name no role and touch the harness"
         + (f", {kept_back} changes to paths the project reserves" if kept_back else "")

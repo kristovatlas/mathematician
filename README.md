@@ -375,7 +375,11 @@ What the runner holds to, from outside any model:
   sessions, or run `resume` afterwards. `bets.py sign` and `run.py
   resume` refuse in a session that the runner started. The list of
   reserved paths counts as it is committed: a `board/reserved.json` that
-  is only on disk reserves nothing, and `run.py check` says so.
+  is only on disk reserves nothing, and `run.py check` says so. A merge
+  does not get a session round the list. A line of history that began
+  before the list did is held against the list as it stood when the
+  session began, and so is everything that differs between the commit the
+  session began at and its last one.
 - **A run that got nowhere.** A role that is still due for every reason
   it was started for, word for word, has got nowhere, whatever it
   committed. It waits before its next run, and after three such runs in

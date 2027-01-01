@@ -120,6 +120,15 @@ list only narrows what a lane allows. The runner stops when such a path
 changed while one of its sessions ran, and holds that session's commits
 against the role it started, whichever role their messages name.
 
+A merge needs a rule of its own here. A commit on a line of history that
+began before the list did has a first parent that holds no list. It is
+held against the list as committed where the check starts, as it is
+against the lanes. And a merge is held only to what it changed itself, so
+it could take a reserved path whole from another parent, in a form that
+no commit in the range gave it. For a session, the runner therefore also
+holds everything that differs between the commit the session began at and
+its last commit against the list as it stood at the first of the two.
+
 - `--role NAME` reads every file of the installed harness from disk and
   compares it, byte for byte, with the last commit; it does the same for
   what is staged, and a file staged for removal counts as removed even if
@@ -338,6 +347,9 @@ What is checked, and how far to trust it.
 **The lane check**
 
 - It does not look in a stash or on another branch.
+- Run by hand with `--since`, it holds the commits one by one. What a
+  merge took whole from another parent is held only for a session of the
+  runner, which knows where the session began.
 - For a path the project reserves it reports the change afterwards, as
   for a lane. Keeping a program from writing a file is the host's
   business. A commit that names no role and changes a reserved path is

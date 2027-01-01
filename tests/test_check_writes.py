@@ -1184,6 +1184,33 @@ class ReservedTest(Project):
         code, said = self.lines("--since", start)
         self.assertEqual(code, 0, said)
 
+    def test_and_for_the_commits_after_those(self):
+        start = self.reserve({"JOURNAL.md": []})
+        self.path("board/reserved.json").write_text(json.dumps({"paths": {}}) + "\n")
+        self.commit("the human gives the log back")
+        (self.repo / "proof.md").write_text("better proof\n")
+        self.commit("a proof", role="lead")          # it leaves the list as it is
+        (self.repo / "JOURNAL.md").write_text("the log, rewritten\n")
+        self.commit("more", role="lead")
+        code, said = self.lines("--since", start)
+        self.assertEqual(code, 0, said)
+
+    def test_the_tools_own_records_are_not_held_even_where_a_pattern_covers_them(self):
+        page = ("harness/" if self.where else "") + "board/STATUS.md"
+        start = self.reserve({page: [], "JOURNAL.md": []})
+        self.path("board/STATUS.md").write_text("# Status\n\nwritten by the tools\n")
+        self.commit("the page", role="lead")
+        git, prefix = check_writes.Git(self.repo), ("harness/" if self.where else "")
+        lines, tally = [], {}
+        self.assertEqual(check_writes.check_history(git, start, prefix, lines.append, tally=tally,
+                                                    session_role="lead"), 0, lines)
+        self.assertEqual(tally, {})
+        (self.repo / "JOURNAL.md").write_text("the log, rewritten\n")     # the control: the list is in force
+        self.commit("more", role="lead")
+        self.assertEqual(check_writes.check_history(git, start, prefix, lines.append, tally=tally,
+                                                    session_role="lead"), 1, lines)
+        self.assertEqual(tally, {"reserved": 1})
+
     def test_a_commit_that_names_no_role_and_changes_a_reserved_path_is_listed(self):
         start = self.reserve({"JOURNAL.md": []})
         (self.repo / "JOURNAL.md").write_text("the log, added to\n")
@@ -1212,6 +1239,51 @@ class ReservedTest(Project):
         self.assertEqual(code, 1, said)
         self.assertIn("JOURNAL.md: the project reserves this path", said)
         self.assertNotIn("side.md:", said)
+
+    def test_a_line_of_history_older_than_the_list_is_held_against_the_list_at_rev(self):
+        start = self.reserve({"JOURNAL.md": []})
+        self.git("checkout", "-q", "-b", "side", self.base)
+        (self.repo / "JOURNAL.md").write_text("a log of its own\n")
+        self.commit("side notes", role="lead")
+        (self.repo / "JOURNAL.md").write_text("a log of its own, and more\n")     # its parent holds no list
+        self.commit("more side notes", role="lead")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-X", "theirs", "-m", "merge\n\nRole: lead", "side")
+        self.assertEqual((self.repo / "JOURNAL.md").read_text(), "a log of its own, and more\n")
+        code, said = self.lines("--since", start)
+        self.assertEqual(code, 1, said)
+        self.assertEqual(said.count("JOURNAL.md: the project reserves this path"), 2, said)
+        self.assertIn("2 changes to paths the project reserves", said)
+
+    def test_positive_control_a_side_line_that_leaves_the_reserved_paths_alone_is_inside_the_lanes(self):
+        start = self.reserve({"JOURNAL.md": []})
+        self.git("checkout", "-q", "-b", "side", self.base)
+        (self.repo / "side.md").write_text("side\n")
+        self.commit("side work", role="lead")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge\n\nRole: lead", "side")
+        code, said = self.lines("--since", start)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("the project reserves", said)
+
+    def test_the_whole_difference_is_held_only_for_the_runner_which_knows_where_a_session_began(self):
+        start = self.reserve({"JOURNAL.md": []})
+        self.git("checkout", "-q", "-b", "side", self.base)
+        (self.repo / "side.md").write_text("side\n")
+        self.commit("side work", role="lead")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "--no-commit", "side")
+        self.git("rm", "-q", "JOURNAL.md")                  # the side's copy: it never held the log
+        self.git("commit", "-q", "-m", "merge\n\nRole: lead")
+        git, prefix = check_writes.Git(self.repo), ("harness/" if self.where else "")
+        lines, tally = [], {}
+        self.assertEqual(check_writes.check_history(git, start, prefix, lines.append, tally=tally), 0, lines)
+        self.assertEqual(tally, {})
+        lines, tally = [], {}
+        self.assertEqual(check_writes.check_history(git, start, prefix, lines.append, tally=tally,
+                                                    session_role="lead"), 1, lines)
+        self.assertEqual(tally, {"reserved": 1})
+        self.assertIn("and now: JOURNAL.md: the project reserves this path", "\n".join(lines))
 
     def test_a_policy_that_cannot_be_read_is_not_a_policy_that_reserves_nothing(self):
         for wrong in ("{", "[]", '{"paths": []}', '{"paths": {"JOURNAL.md": "lead"}}', '{"paths": {}, "more": 1}',
