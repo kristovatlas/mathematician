@@ -92,7 +92,8 @@
   "obstruction-finder": {
     "project_files": true,
     "write": [
-      "add:board/inbox/*"
+      "add:board/inbox/*",
+      "board/inbox/obstruction-*"
     ]
   },
   "resource-manager": {

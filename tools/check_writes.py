@@ -65,16 +65,24 @@ Paths the project keeps for itself. board/reserved.json, which only the
 human changes, may name paths of the project and say which roles may write
 each one:
 
-    {"paths": {"JOURNAL.md": [], "docs/plan.md": [], "results/registry.tsv": ["verifier"]}}
+    {"paths": {"JOURNAL.md": [], "docs/plan.md": [], "results/registry.tsv": ["lead"]}}
 
 A path is written from the top of the repository, with "*" and "**" as in
-a lane. An empty list keeps the path from every role. The policy only
-narrows: it gives no role a file its lane does not. It holds for the files
-on disk, for what is staged and for every commit, and the policy that
-counts is the one that was committed before the change: the last commit
-for the files on disk, a commit's first parent for a commit. A commit
-that names no role and changes such a path is listed. The file is not
-needed; without it nothing is reserved.
+a lane. A pattern names files: for everything under a directory write
+"dir/**", since "dir" or "dir/" alone matches nothing in it. An empty list
+keeps the path from every role. The policy only narrows: it gives no role
+a file its lane does not. It holds for the files on disk, for what is
+staged and for every commit, and the policy that counts is the one that
+was committed before the change: the last commit for the files on disk, a
+commit's first parent for a commit. So the file reserves nothing until it
+is committed. The file itself is kept from every role whatever it lists:
+a commit under a role's name that changes it is reported like a change to
+a reserved path. A commit that names no role and changes such a path is
+listed. The file is not needed; without it nothing is reserved.
+
+The runner passes the role whose session it was (session_role): the
+commits of that session are then held against that role for the reserved
+paths, whichever role their messages name.
 
 This check detects mistakes; it does not confine. A role that can run
 commands can get round a check that runs from files it can write. For a
@@ -540,7 +548,7 @@ def reserved_from(raw, where):
     read is not a policy that reserves nothing."""
     try:
         given = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise CannotCheck(f"{RESERVED} {where} cannot be read: {exc}")
     paths = given.get("paths") if isinstance(given, dict) else None
     if not isinstance(paths, dict) or set(given) - {"paths"}:
@@ -564,10 +572,14 @@ def reserved_at(git, prefix, revision):
     return reserved_from(shown.stdout, f"in commit {revision[:12]}")
 
 
-def kept_from(path, role, policy):
+def kept_from(path, role, policy, own=None):
     """Why the project's policy keeps `path` from `role`, or None. A role
     of None is a writer that named no role: every reserved path is kept
-    from it."""
+    from it. `own` is the path of the policy's own file, which is kept
+    from every writer whatever the policy says: a list that a session
+    could shorten in one commit and use in the next would reserve nothing."""
+    if own is not None and path == own:
+        return f"the list of reserved paths ({RESERVED}) is the human's: no role may write it"
     for pattern, regex, roles in policy:
         if regex.match(path) and role not in roles:
             who = "only " + " and ".join(roles) + " may write it" if roles else "no role may write it"
@@ -643,7 +655,8 @@ def check_tree(git, role, harness, prefix, out, begin=False, tally=None):
         reason = judge(path, permissions[role], prefix, existed, versions, role, reserved)
         if path in refused and not (inner is not None and machine_local(inner)):
             reason = refused[path]
-        kept = None if inner is not None and machine_local(inner) else kept_from(path, role, policy)
+        kept = (None if inner is not None and machine_local(inner)
+                else kept_from(path, role, policy, prefix + RESERVED))
         reason = kept or reason
         was = earlier.get(path) if earlier is not None else None
         if was is not None and was == stands.get(path):
@@ -732,7 +745,7 @@ def harness_paths(paths, prefix):
     return [p for p in paths if inner_path(p, prefix) is not None and not machine_local(inner_path(p, prefix))]
 
 
-def check_history(git, since, prefix, out, tally=None):
+def check_history(git, since, prefix, out, tally=None, session_role=None):
     """`tally` as for check_tree."""
     start = git("rev-parse", "--verify", f"{since}^{{commit}}").strip()
     if git.raw("merge-base", "--is-ancestor", start, "HEAD").returncode != 0:
@@ -793,7 +806,7 @@ def check_history(git, since, prefix, out, tally=None):
                 out(f"commit {commit[:12]} names no role and changes {len(touched)} harness "
                     f"path{'s' if len(touched) != 1 else ''}: {subject}")
             # whoever made it: a reserved path was changed by a commit that names no role the policy allows
-            mine = [path for path in paths if kept_from(path, None, policy)
+            mine = [path for path in paths if kept_from(path, session_role, policy, prefix + RESERVED)
                     and not (inner_path(path, prefix) is not None and machine_local(inner_path(path, prefix)))]
             if mine:
                 kept_back += len(mine)
@@ -826,9 +839,12 @@ def check_history(git, since, prefix, out, tally=None):
                     reason = LINK
                 if "160000" in changes[path]:
                     reason = "a repository inside the harness: this check cannot see into it"
-            kept = None if inner is not None and machine_local(inner) else kept_from(path, role, policy)
+            # for the runner, which knows whose session it was: the name in the message opens nothing
+            writer = role if session_role is None else session_role
+            kept = (None if inner is not None and machine_local(inner)
+                    else kept_from(path, writer, policy, prefix + RESERVED))
             if kept:
-                reason = kept
+                reason = kept + (f" (the session was that of '{show(writer)}')" if writer != role else "")
                 kept_back += 1
                 if tally is not None:
                     tally["reserved"] = tally.get("reserved", 0) + 1

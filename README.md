@@ -368,10 +368,18 @@ What the runner holds to, from outside any model:
   afterwards.
 - **What only you may do.** The runner stops in the same way when the
   record of sign-offs and limits (`board/gates.json`) changes while a
-  session runs, and when a session changes a path that the project
-  reserves in `board/reserved.json` (see `check_writes.py`). So sign a
-  bet between sessions, or run `resume` afterwards. `bets.py sign` and
-  `run.py resume` refuse in a session that the runner started.
+  session runs, and when a path that the project reserves in
+  `board/reserved.json` (see `check_writes.py`) changes while one runs.
+  It cannot tell your own change from a role's. So sign a bet, and write
+  in a reserved file of the checkout the runner works in, between
+  sessions, or run `resume` afterwards. `bets.py sign` and `run.py
+  resume` refuse in a session that the runner started. The list of
+  reserved paths counts as it is committed: a `board/reserved.json` that
+  is only on disk reserves nothing, and `run.py check` says so.
+- **A run that got nowhere.** A role that is still due for every reason
+  it was started for, word for word, has got nowhere, whatever it
+  committed. It waits before its next run, and after three such runs in
+  a row it is held back for a day and you are told.
 - **The machine and the branch.** Nothing is started, by a pass or by
   hand, while `board/guard.json` cannot be used, or while a disk that it
   marks `"must_be_mount"` is not mounted. Nothing is started on a working
@@ -522,7 +530,11 @@ file holds lines that no install wrote, the install stops and changes
 nothing until you have moved them and run it with `--replace-changed`.
 The runner starts nothing while git does not ignore its records, what
 sessions were told and what they printed, and nothing in a repository
-that has no commit yet. The install replaces only what an
+that has no commit yet. An obstruction report now says which version of
+the card it was written on. A main bet that was at work before that has a
+report without such a line, so an update closes it until the finder has
+written a new report and the direction review has handled it. The install
+replaces only what an
 install put there: if those two directories hold a file that its record
 does not name, it stops and names the file. If an installed prompt or tool
 was changed since, it stops as well, until you run it with

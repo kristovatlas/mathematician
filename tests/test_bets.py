@@ -227,8 +227,7 @@ class ObstructionReportTest(Base):
         for text in ("NONE FOUND. Examined the first method.\n",          # it does not say which card
                      f"Card: {'0' * 64}\n\nNONE FOUND\n",                 # another card
                      f"Card: {bets.digest(self.card().read_text())[:11]}\n",     # too short to name one
-                     f"The card: {bets.digest(self.card().read_text())}\n",      # not the line
-                     f"    Card: {bets.digest(self.card().read_text())}\n"):     # quoted, not stated
+                     f"The card: {bets.digest(self.card().read_text())}\n"):     # not the line
             with self.subTest(text=text):
                 self.report(text=text)
                 self.assertEqual(self.state()["report"], "other card")
@@ -804,6 +803,89 @@ class SinceTest(Base):
         done = self.tool("verdict", "b1", "on-track", "fine", "--seen", mark)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("does not fit this bet as it is now", done.stderr)
+
+
+class ReportReadingTest(unittest.TestCase):
+    """Which file is a report on a bet, whether it is finished, and which card it names."""
+    CARD = "# Bet b1: round widgets\n\nStatus: proposed\nKind: main\n\n## Budget\n\nSessions: 5\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.harness = Path(self.tmp.name)
+        for bet in ("b1", "b12"):
+            self.bet(bet)
+        self.inbox = self.harness / "board" / "inbox"
+        (self.inbox / "done").mkdir(parents=True)
+        self.fp = bets.digest(self.CARD)
+
+    def bet(self, name):
+        (self.harness / "board" / "bets" / name).mkdir(parents=True)
+        (self.harness / "board" / "bets" / name / "card.md").write_text(self.CARD.replace("b1", name))
+
+    def stands(self, bet="b1"):
+        return bets.obstruction_report(self.harness, bet, self.CARD.replace("b1", bet))
+
+    def only(self, name, text, folder=None):
+        for old in list(self.inbox.glob("obstruction-*")) + list((self.inbox / "done").glob("obstruction-*")):
+            old.unlink()
+        (folder or self.inbox).joinpath(name).write_text(text, newline="")
+        return self.stands()
+
+    def test_positive_control_a_finished_report_on_this_card_counts(self):
+        self.assertEqual(self.stands(), "none")
+        self.assertEqual(self.only("obstruction-2030-01-01-b1.md", f"Card: {self.fp}\n\nNONE FOUND\n"), "waiting")
+        self.assertEqual(self.only("obstruction-2030-01-01-b1.md", f"Card: {self.fp}\n\nNONE FOUND\n",
+                                   self.inbox / "done"), "handled")
+        self.assertEqual(self.only("obstruction-2030-01-01-b1.md", f"Card: {'0' * 64}\n\nNONE FOUND\n"), "other card")
+        self.assertEqual(self.only("obstruction-2030-01-01-b1.md", "NONE FOUND\n"), "other card")
+
+    def test_the_mark_of_an_unfinished_report_is_read_however_it_is_dressed(self):
+        for mark in ("INCOMPLETE: the floor", "**INCOMPLETE:** the floor", "# INCOMPLETE", "> INCOMPLETE: x",
+                     "Incomplete: the floor", "\ufeffINCOMPLETE: x", "# Report on b1\n\nINCOMPLETE: the floor",
+                     "# Report on b1\n\n_INCOMPLETE_\n", "\n\n  `INCOMPLETE`"):
+            with self.subTest(mark=mark):
+                self.assertEqual(self.only("obstruction-b1.md", f"{mark}\n\nCard: {self.fp}\n\nNONE FOUND\n"),
+                                 "incomplete")
+
+    def test_the_word_further_down_a_finished_report_is_not_the_mark(self):
+        text = f"# Report on b1\n\nCard: {self.fp}\n\nNONE FOUND: what was tried.\n\nIncomplete data on the floor.\n"
+        self.assertEqual(self.only("obstruction-b1.md", text), "waiting")
+
+    def test_the_card_line_is_read_however_it_is_dressed(self):
+        for line in (f"Card: {self.fp}", f"Card: `{self.fp}`", f"**Card:** {self.fp}", f"> Card: {self.fp}",
+                     f"Card:{self.fp[:12]}", f"  Card: {self.fp}  "):
+            with self.subTest(line=line):
+                self.assertEqual(self.only("obstruction-b1.md", f"{line}\n\nNONE FOUND\n"), "waiting")
+        self.assertEqual(self.only("obstruction-b1.md", f"Card: {self.fp}\r\n\r\nNONE FOUND\r\n"), "waiting")
+        for line in (f"The card: {self.fp}", f"Card: {self.fp[:11]}", f"Card: {self.fp} or so"):
+            with self.subTest(line=line):
+                self.assertEqual(self.only("obstruction-b1.md", f"{line}\n\nNONE FOUND\n"), "other card")
+
+    def test_positive_control_a_later_report_has_a_number_and_counts(self):
+        text = f"Card: {self.fp}\n\nNONE FOUND\n"
+        for name in ("obstruction-2030-01-01-b1-2.md", "obstruction-b1-3.md", "obstruction-2030-01-01-b1-14"):
+            with self.subTest(name=name):
+                self.assertEqual(self.only(name, text), "waiting")
+        for name in ("obstruction-2030-01-01-b1-second.md", "obstruction-2030-01-01-b1-.md", "notes-b1-2.md",
+                     "obstruction-2030-01-01-b12.md", "obstruction-2030-01-01-b1-12345.md"):
+            with self.subTest(name=name):
+                self.assertEqual(self.only(name, text), "none")
+
+    def test_a_name_that_is_another_bets_id_in_full_is_that_bets_report(self):
+        other = bets.digest(self.CARD.replace("b1", "b1-2"))
+        self.only("obstruction-2030-01-01-b1-2.md", f"Card: {other}\n\nNONE FOUND\n")
+        self.assertEqual(self.stands("b1"), "other card")       # read as a second report on b1, for want of
+        self.bet("b1-2")                                        # a bet of that name
+        self.assertEqual((self.stands("b1"), self.stands("b1-2")), ("none", "waiting"))
+
+    def test_with_several_reports_the_one_on_this_card_decides(self):
+        self.only("obstruction-2030-01-01-b1.md", f"Card: {'0' * 64}\n\nCEILING\n", self.inbox / "done")
+        self.assertEqual(self.stands(), "other card")
+        (self.inbox / "obstruction-2030-01-01-b1-2.md").write_text(f"INCOMPLETE\n\nCard: {self.fp}\n")
+        self.assertEqual(self.stands(), "incomplete")
+        (self.inbox / "obstruction-2030-01-01-b1-2.md").write_text(f"Card: {self.fp}\n\nNONE FOUND\n")
+        self.assertEqual(self.stands(), "waiting")
 
 
 if __name__ == "__main__":

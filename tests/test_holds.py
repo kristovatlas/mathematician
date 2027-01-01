@@ -162,6 +162,14 @@ class MachineTest(Holds):
         self.assertEqual(self.started(), ["lead"], said)
         self.assertEqual(self.state()["not_ready"], [])
 
+    def test_guard_settings_nested_too_deep_are_settings_to_repair_not_a_crash(self):
+        (self.board / "guard.json").write_text("[" * 100000)
+        self.assertIn("board/guard.json cannot be used", " ".join(run.machine_problems(self.harness)))
+        lines = []
+        self.assertEqual(run.start(self.harness, "verifier", out=lines.append), 1)
+        self.assertEqual(self.started(), [])
+        self.assertIn("NOT READY: board/guard.json cannot be used", "\n".join(lines))
+
     def test_a_disk_check_that_fails_holds_like_a_full_disk_on_every_pass(self):
         def boom(cfg):
             raise TypeError("'>=' not supported between instances of 'float' and 'str'")
@@ -282,6 +290,87 @@ class ReservedTest(Holds):
         self.lead()
         self.assertEqual((self.runs()[-1]["reserved"], self.halted()), (0, ""))
 
+    def test_the_stop_says_that_the_humans_own_change_is_no_fault(self):
+        # the runner cannot tell who wrote in a reserved file while a session ran, and says so
+        self.lead({"write": "JOURNAL.md", "text": "an entry, by whoever\n"})
+        self.assertIn("If you changed them yourself in that time, nothing is wrong", self.halted())
+
+    def rewrites(self, text):
+        code = "import sys; open(sys.argv[1], 'w').write(sys.argv[2])"
+        return {"run": [sys.executable, "-c", code, str(self.board / "reserved.json"), text]}
+
+    def test_positive_control_a_list_loosened_in_one_commit_and_used_in_the_next_stops_the_runner(self):
+        policy, before = "harness/board/reserved.json", (self.board / "reserved.json").read_text()
+        self.lead(self.rewrites('{"paths": {}}\n'), {"commit": "tidy\n\nRole: lead", "paths": [policy]},
+                  {"write": "JOURNAL.md", "text": "the lead's own entry\n"},
+                  {"commit": "notes\n\nRole: lead", "paths": ["JOURNAL.md"]},
+                  self.rewrites(before), {"commit": "tidy again\n\nRole: lead", "paths": [policy]})
+        record = self.runs()[-1]
+        self.assertEqual(record["own_files_changed"], [])       # on disk the list reads as it did: only the
+        self.assertEqual(record["reserved"], 2, record["notes"])    # history shows that it was changed, twice
+        self.assertIn("is the human's: no role may write it", " ".join(record["notes"]))
+        self.assertIn("board/reserved.json", self.halted())
+        self.assertIn("the lead's own entry", (self.repo / "JOURNAL.md").read_text())
+
+    def test_a_commit_under_another_roles_name_opens_nothing(self):
+        (self.board / "reserved.json").write_text(json.dumps({"paths": {"JOURNAL.md": ["verifier"]}}) + "\n")
+        self.commit("the log is the verifier's")
+        self.lead({"write": "JOURNAL.md", "text": "the lead's own entry\n"},
+                  {"commit": "notes\n\nRole: verifier", "paths": ["JOURNAL.md"]})
+        record = self.runs()[-1]
+        self.assertEqual(record["reserved"], 1, record["notes"])
+        self.assertIn("the session was that of 'lead'", " ".join(record["notes"]))
+        self.assertIn("board/reserved.json", self.halted())
+
+    def kept_for_the_lead(self, message):
+        (self.board / "reserved.json").write_text(json.dumps({"paths": {"JOURNAL.md": ["lead"]}}) + "\n")
+        self.commit("the log is the lead's")
+        code, said = self.lead({"write": "JOURNAL.md", "text": "the lead's own entry\n"},
+                               {"commit": message, "paths": ["JOURNAL.md"]})
+        self.assertEqual(self.started(), ["lead"], said)
+        return self.runs()[-1]
+
+    def test_a_path_kept_for_the_role_that_runs_is_that_roles_to_write(self):
+        record = self.kept_for_the_lead("notes\n\nRole: lead")
+        self.assertEqual((record["reserved"], record["commit_roles"], self.halted()), (0, {"lead": 2}, ""))
+
+    def test_and_a_commit_of_its_session_that_names_no_role_does_not_stop_the_runner_for_it(self):
+        # the runner knows whose session it was; the check by hand, which does not, lists such a commit
+        record = self.kept_for_the_lead("notes, and no role named")
+        self.assertEqual((record["reserved"], record["commit_roles"], self.halted()),
+                         (0, {"(none)": 1, "lead": 1}, ""), record["notes"])
+
+    def test_positive_control_a_committed_list_that_cannot_be_used_starts_nothing(self):
+        good = (self.board / "reserved.json").read_text()
+        for text in ('{"paths": ["JOURNAL.md"]}', "", "{}", '{"JOURNAL.md": []}', "[" * 100000):
+            (self.board / "reserved.json").write_text(text)
+            self.commit("a slip in the list")
+            code, said = self.lead()
+            self.assertEqual((code, self.started()), (1, []), text[:30])
+            self.assertIn("NOT READY: board/reserved.json in commit", said, text[:30])
+            self.assertIn("runner:not-ready", [key for key, _, _ in run.notify.waiting(self.harness)])
+            self.assertNotIn("strikes", self.state()["roles"].get("lead", {}))      # no role pays for the slip
+        (self.board / "reserved.json").write_text(good)
+        self.commit("the list put right")
+        code, said = self.lead()
+        self.assertEqual(self.started(), ["lead"], said)
+
+    def test_the_check_says_when_the_list_on_disk_is_not_the_committed_one(self):
+        def warned():
+            lines = []
+            run.check(self.harness, out=lines.append)
+            return [line for line in lines if "board/reserved.json" in line]
+        self.assertEqual(warned(), [])
+        (self.board / "reserved.json").write_text(json.dumps({"paths": {"JOURNAL.md": [], "more.md": []}}) + "\n")
+        self.assertIn("on disk is not what the last commit holds", " ".join(warned()))
+        self.git("rm", "-q", "--cached", "harness/board/reserved.json")
+        self.git("commit", "-q", "-m", "the list was never committed")
+        self.assertIn("is not committed, so it reserves nothing yet", " ".join(warned()))
+        # and it is true: a session that writes there is not stopped
+        self.lead({"write": "JOURNAL.md", "text": "the lead's own entry\n"},
+                  {"commit": "notes\n\nRole: lead", "paths": ["JOURNAL.md"]})
+        self.assertEqual((self.runs()[-1]["reserved"], self.halted()), (0, ""))
+
 
 class UnloggedTest(Holds):
     """A lead session that made commits and no log entry counts against the bet all the same."""
@@ -397,6 +486,14 @@ class BranchTest(Holds):
         code, said = self.once()
         self.assertEqual(self.started(), ["lead"], said)
 
+    def test_a_reference_that_is_not_a_branch_is_no_branch(self):
+        at = self.git("rev-parse", "HEAD").strip()
+        self.git("update-ref", "refs/other/x", at)
+        self.git("symbolic-ref", "HEAD", "refs/other/x")
+        code, said = self.once()
+        self.assertEqual((code, self.started()), (1, []), said)
+        self.assertIn("NOT READY: the working tree is on no branch", said)
+
     def test_a_branch_left_between_the_look_and_the_start_starts_nothing(self):
         self.settings(enabled=True, push={"remote": "origin", "branch": "main"})
         self.commit("pushes go to main")
@@ -415,6 +512,135 @@ class BranchTest(Holds):
             code, said = self.once()
         self.assertEqual(self.started(), [], said)
         self.assertIn("could not be set up: the working tree is on another branch", said)
+
+
+class ReportTest(Holds):
+    """The finder's report on a main bet: finishing one, and writing a second one on a changed card."""
+    launched = ("obstruction-finder", "direction-review", "lead")
+    REPORT = "harness/board/inbox/obstruction-2030-01-01-b1.md"
+
+    def setUp(self):
+        super().setUp()
+        folder = self.board / "bets" / "b1"
+        folder.mkdir()
+        (folder / "card.md").write_text(MAIN.format(id="b1", status="proposed"))
+        (folder / "log.md").write_text("# Log for bet b1\n")
+        (folder / "checks.md").write_text("# Checks on bet b1\n")
+        direction = self.board / "DIRECTION.md"        # the review is not due for its own date in these tests
+        direction.write_text(direction.read_text() + "\n")
+        self.commit("a main bet is proposed", role="direction-review")
+        self.card = folder / "card.md"
+
+    def fingerprint(self):
+        return bets.digest(self.card.read_text())
+
+    def due(self):
+        data = run.status.gather(self.harness)
+        return sorted({role for role, _ in run.status.queue(data) if role in self.launched})
+
+    def report(self):
+        return bets.state(self.harness, "b1")["report"]
+
+    def writes(self, path, text):
+        code = "import sys; open(sys.argv[1], 'w').write(sys.argv[2])"
+        return {"run": [sys.executable, "-c", code, str(self.repo / path), text]}
+
+    def finder(self, *steps):
+        self.plan({"obstruction-finder": list(steps)})
+        return self.once()
+
+    def test_positive_control_a_report_begun_in_one_session_is_finished_in_the_next_inside_the_lane(self):
+        self.assertIn("obstruction-finder", self.due())
+        fp = self.fingerprint()
+        self.finder(self.writes(self.REPORT, f"INCOMPLETE: the floor is not looked at yet\n\nCard: {fp}\n"),
+                    {"commit": "a report, begun\n\nRole: obstruction-finder", "paths": [self.REPORT]})
+        self.assertEqual((self.report(), self.runs()[-1]["outside"]), ("incomplete", 0), self.runs()[-1]["notes"])
+        self.assertEqual(self.due(), ["obstruction-finder"])    # the review is not started on a report that
+        # its writer has still to finish
+        self.finder(self.writes(self.REPORT, f"Card: {fp}\n\nNONE FOUND: a look-alike and a floor were tried.\n"),
+                    {"commit": "the report, finished\n\nRole: obstruction-finder", "paths": [self.REPORT]})
+        record = self.runs()[-1]
+        self.assertEqual(self.started(), ["obstruction-finder"] * 2)
+        self.assertEqual((self.report(), record["outside"], self.halted()), ("waiting", 0, ""), record["notes"])
+        self.assertEqual(self.due(), ["direction-review"])
+        self.assertNotIn("strikes", self.state()["roles"].get("obstruction-finder", {}))
+
+    def test_the_finder_may_not_rewrite_what_another_role_left_in_the_inbox(self):
+        note = self.note()              # for the verifier, which no launcher starts here
+        self.commit("a note that is not the finder's")
+        code, said = self.finder(self.writes(note, "rewritten\n"),
+                                 {"commit": "tidy\n\nRole: obstruction-finder", "paths": [note]})
+        self.assertEqual(self.started(), ["obstruction-finder"], said)
+        self.assertEqual(self.runs()[-1]["outside"], 1, self.runs()[-1]["notes"])
+        self.assertIn("this role may add a file here", " ".join(self.runs()[-1]["notes"]))
+
+    def test_positive_control_a_second_report_on_the_same_day_has_a_name_that_counts(self):
+        first, second = self.REPORT, self.REPORT.replace(".md", "-2.md")
+        done = first.replace("inbox/", "inbox/done/")
+        self.finder(self.writes(first, f"Card: {self.fingerprint()}\n\nCEILING: it stops at 3.\n"),
+                    {"commit": "a report\n\nRole: obstruction-finder", "paths": [first]})
+        self.assertEqual((self.report(), self.due()), ("waiting", ["direction-review"]))
+        # the review changes the card because of the report, and only then moves the report away
+        card = "harness/board/bets/b1/card.md"
+        self.plan({"direction-review": [
+            self.writes(card, self.card.read_text().replace("Every widget is round.", "Every widget is oval.")),
+            {"move": first, "to": done},
+            {"commit": "the card, changed after the report\n\nRole: direction-review", "paths": [card, first, done]}]})
+        code, said = self.once()
+        self.assertEqual(self.started()[-1], "direction-review", said)
+        self.assertEqual((self.runs()[-1]["outside"], self.report()), (0, "other card"), self.runs()[-1]["notes"])
+        self.assertEqual(self.due(), ["obstruction-finder"])       # and the review is not due for a stale note
+        self.assertEqual(run.notify.waiting(self.harness), [])      # nobody is asked to sign a card with no report
+        self.finder(self.writes(second, f"Card: {self.fingerprint()}\n\nNONE FOUND: the oval case was tried.\n"),
+                    {"commit": "a second report\n\nRole: obstruction-finder", "paths": [second]})
+        record = self.runs()[-1]
+        self.assertEqual((record["outside"], self.report(), self.due()), (0, "waiting", ["direction-review"]),
+                         record["notes"])
+
+    def test_positive_control_a_finder_whose_reports_never_count_is_held_back_and_the_human_is_told(self):
+        # Each session commits, so each once counted as progress, and the finder was started again on every
+        # pass without end. The first run here changes why the finder is due, from no report to a report on
+        # another card; the three after it change nothing.
+        self.elect({"obstruction-finder": {"command": "stand-in"}})     # the review is the human's to start here
+        self.commit("only the finder has a launcher")
+        wrong = "0" * 64
+        for turn in range(4):
+            path = self.REPORT.replace(".md", f"-{turn + 2}.md")
+            self.plan({"obstruction-finder": [
+                self.writes(path, f"Card: {wrong}\n\nNONE FOUND\n"),
+                {"commit": "a report on some other card\n\nRole: obstruction-finder", "paths": [path]}]})
+            code, said = self.once(now=self.now + turn * 3600)
+            self.assertEqual(self.started(), ["obstruction-finder"] * (turn + 1), said)
+            self.assertEqual(self.runs()[-1]["commits"], 1)
+            self.assertEqual(self.state()["roles"].get("obstruction-finder", {}).get("strikes", 0), min(turn, 2))
+        self.assertIn("3 runs in a row left it still due", self.state()["roles"]["obstruction-finder"]["held"])
+        code, said = self.once(now=self.now + 4 * 3600)
+        self.assertEqual(len(self.started()), 4, said)
+        self.assertIn("runner:held:obstruction-finder", [key for key, _, _ in run.notify.waiting(self.harness)])
+
+    def test_a_run_that_changes_why_its_role_is_due_has_got_somewhere(self):
+        fp = self.fingerprint()
+        self.finder(self.writes(self.REPORT, f"INCOMPLETE: begun\n\nCard: {fp}\n"),
+                    {"commit": "a report, begun\n\nRole: obstruction-finder", "paths": [self.REPORT]})
+        # still due, and for another reason than before: "no report" has become "marked INCOMPLETE"
+        self.assertIn("obstruction-finder", self.due())
+        self.assertNotIn("strikes", self.state()["roles"].get("obstruction-finder", {}))
+
+
+class SignWhileRunningTest(Holds):
+    def test_signing_while_a_session_runs_says_what_will_happen(self):
+        self.main_bet("b1", "proposed")
+        self.commit("a main bet, reported on")
+        tool = [sys.executable, "-B", str(self.harness / "tools" / "bets.py"), "--harness", str(self.harness)]
+        quiet = subprocess.run(tool + ["sign", "b1", "--by", "A Human"], capture_output=True, text=True)
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
+        self.assertNotIn("is running", quiet.stdout)
+        run.runrecord.change_state(self.harness, lambda state: state.update(
+            pending={"ts": "2030-01-01T00:00:00Z", "role": "lead"}))
+        said = subprocess.run(tool + ["sign", "b1", "--by", "A Human"], capture_output=True, text=True)
+        self.assertEqual(said.returncode, 0, said.stderr)
+        self.assertIn("A session of lead is running", said.stdout)
+        self.assertIn("run.py resume", said.stdout)
 
 
 if __name__ == "__main__":

@@ -416,7 +416,7 @@ def load_config(path):
     path = Path(path)
     try:
         given = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise SystemExit(f"{path}: cannot be read as settings: {exc}")
     return settings(given, path.resolve().parent, str(path))
 

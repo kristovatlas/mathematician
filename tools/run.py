@@ -131,8 +131,10 @@ line, main bets come first. The bet's card chooses the lead's profile.
 
 What happens when a run goes badly.
 - A run that leaves its role still due and makes no commit got nowhere.
-  The role waits "retry_minutes", then twice that, and after "strikes" such
-  runs in a row it is held back for a day and the human is told.
+  So did one that made commits and left every reason the role was started
+  for standing, word for word. The role waits "retry_minutes", then twice
+  that, and after "strikes" such runs in a row it is held back for a day
+  and the human is told.
 - When the end of the output matches "limit", the launcher waits
   "limit_wait_minutes", doubling each time up to eight times that. A role
   that has a profile called "fallback" in board/models.json runs with that
@@ -1167,7 +1169,8 @@ def session(harness, settings, chosen, by="runner", now=None, lock=None):
             elif head_after != head_before:
                 named = commits_since(git, head_before)
                 lines = []
-                outside += check_writes.check_history(git, head_before, prefix, lines.append, tally=tally)
+                outside += check_writes.check_history(git, head_before, prefix, lines.append, tally=tally,
+                                                      session_role=role)
                 found_notes += [line for line in lines if not line.startswith(("history since", "note:"))][:10]
         except (check_writes.CannotCheck, OSError, subprocess.SubprocessError) as exc:
             found_notes.append(f"the commits could not be checked after the session: {exc}")
@@ -1315,12 +1318,16 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
     state cannot be written; the mark that a run is unfinished then stays,
     and the next pass starts nothing."""
     role, launcher = record["role"], record["launcher"]
-    still_due = False
+    still_due = same = False
     if by == "runner":
         data = status.gather(harness, now=now)
-        still_due = any(name == role for name, _ in status.queue(data))
+        due_for = [board.one_line(reason)[:200] for name, reason in status.queue(data) if name == role]
+        still_due = bool(due_for)
+        # every reason it was started for stands as it did, word for word: whatever the session committed,
+        # the role is where it was, and starting it again at once would be the same run again
+        same = bool(record.get("reasons")) and all(reason in due_for for reason in record["reasons"])
     moved = record["head_after"] != record["head_before"]
-    progress = moved or (record["outcome"] == "ok" and not still_due)
+    progress = (moved and not same) or (record["outcome"] == "ok" and not still_due)
     told = []
     stops = []
     if record["own_files_changed"]:
@@ -1343,10 +1350,11 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
                      f"time, nothing is wrong. If you did not, a session did what only you may do: look at that "
                      f"file and at the bets on the status page before any role is started on the strength of it")
     if record.get("reserved"):
-        stops.append(f"the session of {role} that began {record['ts']} changed {record['reserved']} "
-                     f"path{'s' if record['reserved'] != 1 else ''} that the project reserves "
-                     f"({check_writes.RESERVED}). The status page lists them. Put right what should not have "
-                     f"changed before the work goes on")
+        stops.append(f"{record['reserved']} path{'s' if record['reserved'] != 1 else ''} that the project "
+                     f"reserves ({check_writes.RESERVED}) changed while {role} was running (the run that began "
+                     f"{record['ts']}). The status page lists them. If you changed them yourself in that time, "
+                     f"nothing is wrong. If you did not, the session wrote what it may not: put that right "
+                     f"before the work goes on")
     if record.get("runs_lost"):
         stops.append(f"while {role} was running (the run that began {record['ts']}) the record of runs "
                      f"{record['runs_lost']}, so the day's allowance no longer counts the runs before it. Look at "
@@ -1389,8 +1397,8 @@ def after(harness, settings, election, record, now, has_fallback, by="runner"):
         strikes = (int(mine["strikes"]) if number(mine.get("strikes")) else 0) + 1
         mine["strikes"] = strikes
         if strikes >= settings["strikes"]:
-            mine["held"] = (f"{strikes} runs in a row left it still due and made no commit "
-                            f"(the last ended: {record['outcome']})")
+            mine["held"] = (f"{strikes} runs in a row left it still due and made no commit, or none that "
+                            f"changed why it is due (the last ended: {record['outcome']})")
             mine["hold_until"] = now + HELD_HOURS * 3600
             mine["strikes"] = settings["strikes"] - 1      # one more such run holds it again
         else:
@@ -1615,10 +1623,31 @@ def machine_problems(harness):
     return []
 
 
+def reserved_notes(harness):
+    """A line for a person if the list of reserved paths on disk is not
+    the committed one: the committed one is what sessions are held
+    against, so a list that was written and never committed reserves
+    nothing."""
+    try:
+        inside, top, prefix = check_writes.locate(str(harness))
+        on_disk = (inside / check_writes.RESERVED).read_bytes()
+        shown = check_writes.Git(top).raw("show", f"HEAD:{prefix}{check_writes.RESERVED}")
+    except FileNotFoundError:
+        return []
+    except (check_writes.CannotCheck, OSError, subprocess.SubprocessError):
+        return [f"{check_writes.RESERVED} could not be compared with the last commit"]
+    if shown.returncode != 0:
+        return [f"{check_writes.RESERVED} is not committed, so it reserves nothing yet: commit it"]
+    if shown.stdout != on_disk:
+        return [f"{check_writes.RESERVED} on disk is not what the last commit holds; sessions are held against "
+                f"the committed list until this one is committed"]
+    return []
+
+
 def branch_problem(on, settings):
     """Why no session may be started on the branch the working tree is on
     (`on`, as branch() gives it), or None."""
-    if on is None:
+    if on is None or not on.startswith("refs/heads/"):      # a reference of another kind is no branch either
         return ("the working tree is on no branch, so what a session commits would belong to none. Check out "
                 "the branch the work goes on")
     wanted = backup.named(settings.get("push"), "branch") if isinstance(settings, dict) else ""
@@ -1673,6 +1702,11 @@ def project_problems(harness, top, settings):
     wrong = branch_problem(branch(git), settings)
     if wrong:
         return [wrong]
+    try:                                # a list that cannot be read is not a list that reserves nothing
+        check_writes.reserved_at(git, check_writes.locate(str(harness))[2], "HEAD")
+    except check_writes.CannotCheck as exc:
+        return [f"{board.one_line(str(exc))[:300]}. No session can be held against a list that cannot be read: "
+                f"put {check_writes.RESERVED} right and commit it"]
     # What the runner keeps on this machine must not be taken for work: a role that commits everything in
     # sight would put prompts, output and the day's counts in the history, and a push would send them on.
     # Both files of a session are asked about: a rule for *.log says nothing of what the session was told.
@@ -1950,7 +1984,7 @@ def check(harness, out=tell):
     if found is None:
         return 1
     settings, election, roles = found
-    for line in problems(settings, election, roles, harness)[1]:
+    for line in problems(settings, election, roles, harness)[1] + reserved_notes(harness):
         out(f"warning: {line}")
     if not usable_records(harness, out):
         return 1

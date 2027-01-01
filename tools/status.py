@@ -486,11 +486,16 @@ def gather(harness, now=None, days=None):
                       "damaged": runrecord.damage(harness, now),
                       "spent": runrecord.spent(runs, now), "last_ok": runrecord.last_ok(runs)}
     data["notes"] = {}
+    data["unfinished"] = set()          # obstruction reports that their writer has still to finish
     inbox = board / "inbox"
     requests = set(notify.open_alerts(harness))
     for path in sorted(inbox.iterdir()) if inbox.is_dir() else []:
         if path.is_file() and path not in requests and path.name != "README.md":
             try:
+                if path.name.startswith("obstruction-"):
+                    with open(path, "rb") as handle:
+                        if bets.unfinished(handle.read(bets.REPORT_BYTES).decode("utf-8", "replace")):
+                            data["unfinished"].add(path.name)
                 data["notes"][path.name] = max(0, now - path.stat().st_mtime)
             except OSError:
                 pass
@@ -547,7 +552,10 @@ def queue(data):
         if not isinstance(rules, dict):
             continue
         prefixes = tuple(p for p in rules.get("handles", []) if isinstance(p, str))
-        mine = [age for name, age in data["notes"].items() if prefixes and name.startswith(prefixes)]
+        # a report that is still marked INCOMPLETE waits for the finder, which is asked for it above, and
+        # not for the role that handles reports: that role would be started to find nothing it can do
+        mine = [age for name, age in data["notes"].items() if prefixes and name.startswith(prefixes)
+                and name not in data.get("unfinished", ())]
         if role == "lead" and not any(bet["open"] for bet in data["bets"]):
             mine = []       # the lead does no work while no bet is open, so a note alone does not make it due
         if mine:

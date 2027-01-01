@@ -1173,7 +1173,7 @@ class ReservedTest(Project):
         code, said = self.lines("--since", start)
         self.assertEqual(code, 1, said)
         self.assertIn("JOURNAL.md: the project reserves this path", said)
-        self.assertIn("board/reserved.json: outside this role's lane", said)
+        self.assertIn("board/reserved.json: the list of reserved paths (board/reserved.json) is the human's", said)
 
     def test_the_humans_change_of_the_policy_holds_for_the_commits_after_it(self):
         start = self.reserve({"JOURNAL.md": []})

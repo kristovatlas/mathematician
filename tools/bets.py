@@ -39,13 +39,16 @@ the runner stops when that file changes while a session runs.
 
 The obstruction report on a main bet is a note named
 obstruction-<date>-<bet>.md in board/inbox/, and in board/inbox/done/ once
-the direction review has handled it. It counts for the card it was
-written on: one of its lines reads "Card: " followed by the fingerprint
-that "bets.py card BET" printed when the finder read the card. A report
-whose first line begins with INCOMPLETE does not count, nor does one
-without that line, nor one whose fingerprint is of another version of the
-card. So a card that is changed after its report needs a new report, as it
-needs a new sign-off.
+the direction review has handled it. A later report on the same bet has a
+number before ".md": obstruction-<date>-<bet>-2.md. It counts for the card
+it was written on: one of its lines reads "Card: " followed by the
+fingerprint that "bets.py card BET" printed when the finder read the card.
+A report that is marked INCOMPLETE in one of its first three lines does
+not count, nor does one without that line, nor one whose fingerprint is of
+another version of the card. So a card that is changed after its report
+needs a new report, as it needs a new sign-off. A main bet that was at
+work before reports named their card is closed in the same way until a
+report that does has been written and handled.
 
 A verdict covers what its author read, and no more. Before reading a bet,
 a checking role runs "mark", which prints the number of sessions logged,
@@ -76,6 +79,7 @@ sys.pycache_prefix = ("nul" if sys.platform == "win32" else "/dev/null") + "/non
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import textio  # noqa: E402
 import board  # noqa: E402
+import runrecord  # noqa: E402
 
 try:
     import fcntl
@@ -92,7 +96,10 @@ MARK = re.compile(r"s(\d{1,9})\.c(\d{1,9})\.([0-9a-f]{7,64}|none)\Z")
 FILES = ("card.md", "log.md", "checks.md")
 ROLE_VARIABLE = "MATHEMATICIAN_ROLE"        # set by the runner in the environment of every session it starts
 REPORT_NAME = re.compile(r"obstruction-(?:\d{4}-\d{2}-\d{2}-)?(.+?)(?:\.md)?\Z", re.S)
-CARD_LINE = re.compile(r"^Card:[ \t]*([0-9a-f]{12,64})[ \t]*$", re.M)
+REPORT_NUMBER = re.compile(r"-\d{1,4}\Z")    # a later report on the same bet: obstruction-<date>-<bet>-2.md
+DRESSING = "#>*_` \t"                       # what a writer puts round a mark without changing what it says
+CARD_LINE = re.compile(r"^[>*_` \t]*Card:[*_` \t]*([0-9a-f]{12,64})[*_` \t]*\r?$", re.M)
+MARK_LINES = 3                              # the mark of an unfinished report is looked for this far down
 REPORT_BYTES = 2**20
 # how the obstruction report on a main bet stands, and what the bet's reasons say of each but the last
 REPORTS = {"none": "no obstruction report has been written on it",
@@ -174,20 +181,49 @@ def digest(card):
     return hashlib.sha256(("\n".join(kept).strip() + "\n").encode("utf-8")).hexdigest()
 
 
+def unfinished(text):
+    """Is a report marked as not finished? The mark is the word INCOMPLETE
+    at the start of one of its first lines, in capitals or not, whatever
+    heading, quote or emphasis is put round it."""
+    seen = 0
+    for line in text.lstrip("\ufeff").splitlines():
+        line = line.strip().lstrip(DRESSING)
+        if not line:
+            continue
+        if line.upper().startswith("INCOMPLETE"):
+            return True
+        seen += 1
+        if seen == MARK_LINES:
+            break
+    return False
+
+
+def reports_on(name, bet, others=()):
+    """Is the file called `name` a report on `bet`? Its name ends with the
+    bet's id, or with the id and a number for a later report on the same
+    bet. A name that is another bet's id in full is that bet's."""
+    match = REPORT_NAME.match(name) if name.startswith("obstruction-") else None
+    if not match:
+        return False
+    about = match.group(1)
+    numbered = REPORT_NUMBER.search(about)
+    return about == bet or bool(numbered and about[:numbered.start()] == bet and about not in others)
+
+
 def obstruction_report(harness, bet, card):
     """How the obstruction report on a bet stands for the card as it reads
     now: one of REPORTS. A report counts if it is finished and names this
     card's fingerprint; with several, the one that has got furthest."""
     inbox = Path(harness) / "board" / "inbox"
     wanted, found = digest(card), set()
+    others = set(bet_ids(harness)) - {bet}
     for folder, where in ((inbox / "done", "handled"), (inbox, "waiting")):
         try:
             entries = sorted(folder.iterdir())
         except OSError:
             continue
         for path in entries:
-            match = REPORT_NAME.match(path.name) if path.name.startswith("obstruction-") else None
-            if not match or match.group(1) != bet or not path.is_file():
+            if not reports_on(path.name, bet, others) or not path.is_file():
                 continue
             try:
                 with open(path, "rb") as handle:
@@ -195,7 +231,7 @@ def obstruction_report(harness, bet, card):
             except OSError:
                 found.add("incomplete")     # it cannot be read, so nothing says it is finished
                 continue
-            if board.first_line(text).lstrip("# \t").startswith("INCOMPLETE"):
+            if unfinished(text):
                 found.add("incomplete")
             elif any(wanted.startswith(named) for named in CARD_LINE.findall(text)):
                 found.add(where)
@@ -507,6 +543,14 @@ def main(argv=None):
         print(f"    kind: {current['kind']}; budget: {current['budget']} sessions; "
               f"end date: {current['until'] or 'none'}")
         print(f"    card {record['card']}")
+        try:
+            running = runrecord.read_state(harness)["pending"]
+        except Exception:               # the sign-off stands whatever the runner's records are like
+            running = None
+        if isinstance(running, dict):
+            print(f"A session of {board.one_line(str(running.get('role', '?')))[:40]} is running. The runner stops "
+                  f"when the sign-offs change during a session, because it cannot tell your sign-off from a "
+                  f"role's. Nothing is wrong: when it has stopped, start it again with: run.py resume")
         card = harness / "board" / "bets" / args.bet / "card.md"
         try:
             pending = subprocess.run(["git", "-C", str(harness), "status", "--porcelain", "--", str(card)],

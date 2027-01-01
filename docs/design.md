@@ -114,8 +114,11 @@ It names them in `board/reserved.json`, which only the human changes.
 The check holds the files on disk and every commit against that list as
 it was committed before the change, so a commit that loosens the list and
 uses the looser list at once is held against the stricter one. The list
-only narrows what a lane allows. The runner stops when one of its
-sessions changed such a path.
+itself is kept from every role, so a session cannot loosen it in one
+commit and use it in the next without being stopped for the first. The
+list only narrows what a lane allows. The runner stops when such a path
+changed while one of its sessions ran, and holds that session's commits
+against the role it started, whichever role their messages name.
 
 - `--role NAME` reads every file of the installed harness from disk and
   compares it, byte for byte, with the last commit; it does the same for

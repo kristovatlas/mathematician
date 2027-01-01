@@ -473,7 +473,8 @@ class TroubleTest(Base):
         third = self.now + 50 * 60
         self.once(now=third)
         mine = self.state()["roles"]["verifier"]
-        self.assertEqual(mine["held"], "3 runs in a row left it still due and made no commit (the last ended: ok)")
+        self.assertEqual(mine["held"], "3 runs in a row left it still due and made no commit, or none that changed why it is "
+                                       "due (the last ended: ok)")
         self.assertEqual(round(mine["hold_until"] - third), 24 * 3600)
         code, said = self.once(now=third + 3600)
         self.assertIn("verifier is due and was not started: held back: 3 runs in a row", said)

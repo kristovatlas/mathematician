@@ -85,11 +85,13 @@ succeeds completely, how much closer is the problem to solved?**
   work only with all of these: the status, the sign-off, and a finished
   report on the card as it reads now that you have handled.
 - **A report covers one version of the card.** If a report makes you
-  change the card, make every change in one go and leave the report in
-  the inbox: it no longer covers the card, and the finder is asked again
-  for the new one. Do not move a report to `done/` and change the card
-  afterwards. The status line and the history are not part of what a
-  report or a sign-off covers.
+  change the card, make every change in one go, and only then move the
+  report to `done/`: it no longer covers the card, and the finder is
+  asked again for the new one. Keep that order. A report moved to `done/`
+  while the card still reads as it did tells the human that the bet is
+  ready to sign. The status line and the history are not part of what a
+  report or a sign-off covers. A report that is marked `INCOMPLETE` is
+  the finder's to finish: leave it where it is.
 - **Changing a signed card ends the sign-off.** You may change its status
   line and add to its history. Any other change, including more budget or
   a looser giving-up rule, closes the bet until the human signs it again.
