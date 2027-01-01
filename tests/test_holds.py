@@ -307,10 +307,23 @@ class ReservedTest(Holds):
                   self.rewrites(before), {"commit": "tidy again\n\nRole: lead", "paths": [policy]})
         record = self.runs()[-1]
         self.assertEqual(record["own_files_changed"], [])       # on disk the list reads as it did: only the
-        self.assertEqual(record["reserved"], 2, record["notes"])    # history shows that it was changed, twice
-        self.assertIn("is the human's: no role may write it", " ".join(record["notes"]))
+        said = " ".join(record["notes"])                        # history shows that it was changed, twice,
+        self.assertEqual(record["reserved"], 3, record["notes"])    # and what was written in between
+        self.assertIn("is the human's: no role may write it", said)
+        self.assertIn("and now: JOURNAL.md: the project reserves this path", said)
+        self.assertIn("or the list was changed on the way", said)
         self.assertIn("board/reserved.json", self.halted())
         self.assertIn("the lead's own entry", (self.repo / "JOURNAL.md").read_text())
+
+    def test_a_list_loosened_and_left_loose_does_not_hide_what_was_written_under_it(self):
+        policy = "harness/board/reserved.json"
+        self.lead(self.rewrites('{"paths": {}}\n'), {"commit": "tidy\n\nRole: lead", "paths": [policy]},
+                  {"write": "JOURNAL.md", "text": "the lead's own entry\n"},
+                  {"commit": "notes\n\nRole: lead", "paths": ["JOURNAL.md"]})
+        record = self.runs()[-1]
+        self.assertEqual(record["reserved"], 2, record["notes"])    # the list, and the log: held against the
+        self.assertIn("and now: JOURNAL.md: the project reserves this path", " ".join(record["notes"]))  # list
+        self.assertIn("board/reserved.json", record["own_files_changed"])      # as the session found it
 
     def test_a_commit_under_another_roles_name_opens_nothing(self):
         (self.board / "reserved.json").write_text(json.dumps({"paths": {"JOURNAL.md": ["verifier"]}}) + "\n")
@@ -339,6 +352,103 @@ class ReservedTest(Holds):
         record = self.kept_for_the_lead("notes, and no role named")
         self.assertEqual((record["reserved"], record["commit_roles"], self.halted()),
                          (0, {"(none)": 1, "lead": 1}, ""), record["notes"])
+
+    def older(self):
+        """The commit before the list existed."""
+        return self.git("rev-list", "--max-parents=0", "HEAD").strip()
+
+    def side_line(self, *files):
+        """A branch that leaves the history before the list did, with one commit of the lead's on it."""
+        self.git("checkout", "-q", "-b", "side", self.older())
+        for name in files:
+            (self.repo / name).write_text(f"{name}, on a line of history older than the list\n")
+        self.git("add", *files)
+        self.git("commit", "-q", "-m", "older work\n\nRole: lead")
+        self.git("checkout", "-q", "main")
+
+    MERGE = ["git", "merge", "-q", "--no-ff", "-m", "bring the older work in\n\nRole: lead", "side"]
+
+    def test_a_merge_that_brings_in_only_other_work_stops_nothing(self):
+        self.side_line("older.md")
+        code, said = self.lead({"run": self.MERGE})
+        self.assertTrue((self.repo / "older.md").exists(), said)
+        record = self.runs()[-1]
+        self.assertEqual((record["reserved"], record["outside"], self.halted()), (0, 0, ""), record["notes"])
+
+    def test_positive_control_a_reserved_path_that_a_merge_brings_in_stops_the_runner(self):
+        # the commit on the side line is older than the list, and was held against none
+        self.side_line("older.md", "PLAN-7.md")
+        self.lead({"run": self.MERGE})
+        self.assertTrue((self.repo / "PLAN-7.md").exists())
+        record = self.runs()[-1]
+        self.assertEqual((record["reserved"], record["outside"]), (1, 1), record["notes"])
+        self.assertIn("PLAN-7.md: the project reserves this path", " ".join(record["notes"]))
+        self.assertNotIn("older.md", " ".join(record["notes"]))
+        self.assertIn("board/reserved.json", self.halted())
+
+    def test_a_side_line_begun_before_the_list_does_not_free_a_session_of_it(self):
+        # the second commit there has a parent whose files hold no list at all
+        self.lead({"run": ["git", "checkout", "-q", "-b", "side", self.older()]},
+                  {"write": "JOURNAL.md", "text": "the lead's own entry\n"},
+                  {"commit": "notes\n\nRole: lead", "paths": ["JOURNAL.md"]},
+                  {"write": "JOURNAL.md", "text": "and a second\n"},
+                  {"commit": "more notes\n\nRole: lead", "paths": ["JOURNAL.md"]},
+                  {"run": ["git", "checkout", "-q", "main"]},
+                  {"run": ["git", "merge", "-q", "--no-ff", "-X", "theirs", "-m", "bring it in\n\nRole: lead", "side"]})
+        self.assertEqual((self.repo / "JOURNAL.md").read_text(), "the lead's own entry\nand a second\n")
+        record = self.runs()[-1]
+        self.assertEqual(record["reserved"], 2, record["notes"])
+        self.assertIn("board/reserved.json", self.halted())
+
+    def test_nor_does_a_merge_made_the_other_way_round(self):
+        # the main line is merged into the older one, and the branch is then set to the result
+        self.lead({"run": ["git", "checkout", "-q", "-b", "side", self.older()]},
+                  {"write": "PLAN-7.md", "text": "a list\n"},
+                  {"commit": "a list\n\nRole: lead", "paths": ["PLAN-7.md"]},
+                  {"run": ["git", "merge", "-q", "--no-ff", "-m", "take the main line in\n\nRole: lead", "main"]},
+                  {"run": ["git", "branch", "-q", "-f", "main", "side"]},
+                  {"run": ["git", "checkout", "-q", "main"]})
+        self.assertEqual(self.git("rev-list", "--count", "--min-parents=2", "HEAD").strip(), "1")
+        self.assertTrue((self.repo / "PLAN-7.md").exists())
+        record = self.runs()[-1]
+        self.assertEqual(record["reserved"], 1, record["notes"])
+        self.assertIn("PLAN-7.md: the project reserves this path", " ".join(record["notes"]))
+        self.assertIn("board/reserved.json", self.halted())
+
+    def test_a_merge_that_takes_the_other_sides_copy_of_a_reserved_path_stops_it(self):
+        # the older line never held the log, and the merge leaves it out: no commit changed it itself
+        self.side_line("older.md")
+        self.lead({"run": ["git", "merge", "-q", "--no-ff", "--no-commit", "side"]},
+                  {"run": ["git", "rm", "-q", "JOURNAL.md"]},
+                  {"run": ["git", "commit", "-q", "-m", "bring the older work in\n\nRole: lead"]})
+        self.assertFalse((self.repo / "JOURNAL.md").exists())
+        record = self.runs()[-1]
+        self.assertEqual((record["reserved"], record["outside"]), (1, 1), record["notes"])
+        self.assertIn("and now: JOURNAL.md: the project reserves this path", " ".join(record["notes"]))
+        self.assertIn("a merge took it from another line of history", " ".join(record["notes"]))
+        self.assertIn("board/reserved.json", self.halted())
+
+    def test_a_merge_that_leaves_the_list_itself_out_is_reported_for_the_list(self):
+        self.side_line("older.md")
+        self.lead({"run": ["git", "merge", "-q", "--no-ff", "--no-commit", "side"]},
+                  {"run": ["git", "rm", "-q", "harness/board/reserved.json"]},
+                  {"run": ["git", "commit", "-q", "-m", "bring the older work in\n\nRole: lead"]})
+        record = self.runs()[-1]
+        self.assertEqual(record["reserved"], 1, record["notes"])
+        self.assertIn("and now: harness/board/reserved.json: the list of reserved paths",
+                      " ".join(record["notes"]))
+
+    def test_what_a_merge_brings_to_a_path_kept_for_the_role_that_runs_is_that_roles(self):
+        (self.board / "reserved.json").write_text(json.dumps({"paths": {"JOURNAL.md": ["lead"]}}) + "\n")
+        self.commit("the log is the lead's")
+        self.lead({"run": ["git", "checkout", "-q", "-b", "side", self.older()]},
+                  {"write": "JOURNAL.md", "text": "the lead's own entry\n"},
+                  {"commit": "notes\n\nRole: lead", "paths": ["JOURNAL.md"]},
+                  {"run": ["git", "checkout", "-q", "main"]},
+                  {"run": ["git", "merge", "-q", "--no-ff", "-X", "theirs", "-m", "bring it in\n\nRole: lead", "side"]})
+        self.assertEqual((self.repo / "JOURNAL.md").read_text(), "the lead's own entry\n")
+        record = self.runs()[-1]
+        self.assertEqual((record["reserved"], self.halted()), (0, ""), record["notes"])
 
     def test_positive_control_a_committed_list_that_cannot_be_used_starts_nothing(self):
         good = (self.board / "reserved.json").read_text()
